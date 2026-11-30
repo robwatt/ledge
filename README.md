@@ -33,7 +33,22 @@ Because macOS isolates window ownership inside the WindowServer, Ledge uses a sy
 
 ---
 
-## Setup & Installation
+## Download & Install
+
+Prebuilt releases are published on the [GitHub Releases](https://github.com/robwatt/ledge/releases/latest) page:
+
+1. Download the latest `Ledge-<version>.dmg` (or `Ledge-<version>.zip`) from [Releases](https://github.com/robwatt/ledge/releases/latest).
+2. Open the `.dmg` and drag **Ledge.app** into your **Applications** folder.
+3. Launch **Ledge** from Applications and grant **Accessibility** access when prompted (**System Settings → Privacy & Security → Accessibility**).
+
+> **First-Launch Gatekeeper Note:** Releases are currently ad-hoc signed rather than Apple-notarized. If macOS warns that Ledge cannot be verified on first launch, either open **System Settings → Privacy & Security** and click **Open Anyway**, or run:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Ledge.app
+> ```
+
+---
+
+## Building from Source
 
 ### 1. Clone the Repository
 
@@ -72,6 +87,26 @@ On first launch, Ledge appears in the macOS menu bar (look for the overlapping-w
 
 1. In Xcode, switch the active scheme to **LedgeTests** (or press `⌘U` with the `LedgeTests` scheme selected).
 2. Build the `Ledge` scheme first if you have made code changes, since `LedgeTests` uses `Ledge.app` as its test host.
+
+### 6. Packaging a Release
+
+To build an ad-hoc signed Release bundle and package it into `.dmg`, `.zip`, and `.sha256` assets under `dist/`:
+
+```bash
+./scripts/package-release.sh          # uses MARKETING_VERSION from Ledge.xcodeproj (e.g. 1.0.0)
+# or specify a version explicitly:
+./scripts/package-release.sh 1.0.0
+```
+
+Then tag the release and upload the generated files in `dist/` to [GitHub Releases](https://github.com/robwatt/ledge/releases/new) (or via the GitHub CLI):
+
+```bash
+git tag -a v1.0.0 -m "Ledge v1.0.0"
+git push origin v1.0.0
+gh release create v1.0.0 dist/Ledge-1.0.0.dmg dist/Ledge-1.0.0.zip dist/Ledge-1.0.0.sha256 \
+  --title "Ledge v1.0.0" \
+  --generate-notes
+```
 
 ---
 
