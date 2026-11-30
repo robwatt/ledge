@@ -8,6 +8,35 @@ Because macOS isolates window ownership inside the WindowServer, Ledge uses a sy
 
 ---
 
+## Screenshots
+
+### Floating Liquid Glass Tab Shelf
+
+Windows from different apps (Chrome, App Store, and Finder) grouped under a single floating Liquid Glass tab shelf:
+
+<p align="center">
+  <img src="docs/screenshots/grouped-tabs.png" alt="Ledge floating Liquid Glass tab shelf grouping Chrome, App Store, and Finder windows" width="542" />
+</p>
+
+### Menu Bar Popover & Settings
+
+<table>
+  <tr>
+    <th align="center">Menu Bar Popover</th>
+    <th align="center">Settings</th>
+  </tr>
+  <tr>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/taskbar-ui.png" alt="Ledge menu bar popover showing active groups and open windows" width="340" />
+    </td>
+    <td align="center" valign="top">
+      <img src="docs/screenshots/settings-ui.png" alt="Ledge Settings window with drag-to-group, tab shelf, shortcuts, excluded apps, and saved groups options" width="440" />
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Features
 
 - **Cross-App Window Grouping** — Group standard windows from the same app or completely different apps under a single floating tab bar.
@@ -74,7 +103,7 @@ open Ledge.xcodeproj
 
 ### 4. Grant Accessibility Permission
 
-On first launch, Ledge appears in the macOS menu bar (look for the overlapping-windows icon).
+On first launch, Ledge appears in the macOS menu bar (look for the tabbed-window icon).
 
 1. Click the **Ledge** icon in the menu bar.
 2. Click **Grant Permission** (or **Setup Guide** → **Open System Settings**).
