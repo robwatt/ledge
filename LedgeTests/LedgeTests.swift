@@ -990,6 +990,109 @@ struct Phase5FeaturesTests {
         #expect(groupCoordinator.group(id: backGroup.id) == nil)
         #expect(groupCoordinator.group(id: frontGroup.id) != nil)
     }
+
+    @Test("Groups on another virtual desktop survive pruning while off-Space and dissolve only when closed")
+    func groupsSurviveSwitchingSpacesAndPruneOnlyWhenActuallyClosed() throws {
+        let suiteName = "com.raw.Ledge.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = LedgeSettings(defaults: defaults)
+        let catalog = WindowCatalog()
+        let presenter = SpyTabBarPresenter()
+        let display = DisplayMetrics(
+            axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            axVisibleFrame: CGRect(x: 0, y: 37, width: 1512, height: 945),
+            primaryScreenHeight: 982
+        )
+        let groupCoordinator = GroupCoordinator(
+            windowCatalog: catalog,
+            settings: settings,
+            presenter: presenter,
+            displayMetricsProvider: { [display] }
+        )
+        let appCoordinator = AppCoordinator(
+            settings: settings,
+            windowCatalog: catalog,
+            groupCoordinator: groupCoordinator
+        )
+
+        let space1WindowA = WindowSnapshot(
+            windowID: 801,
+            pid: 2001,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Chrome",
+            title: "Docs",
+            axFrame: CGRect(x: 100, y: 120, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let space1WindowB = WindowSnapshot(
+            windowID: 802,
+            pid: 2002,
+            bundleIdentifier: "com.apple.Terminal",
+            appName: "Terminal",
+            title: "Shell",
+            axFrame: CGRect(x: 120, y: 140, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        let space2Window = WindowSnapshot(
+            windowID: 803,
+            pid: 2003,
+            bundleIdentifier: "com.apple.Notes",
+            appName: "Notes",
+            title: "Scratchpad",
+            axFrame: CGRect(x: 200, y: 160, width: 700, height: 500),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+
+        // Start on Space 1 and group 801 + 802.
+        catalog.seedForTesting(
+            windows: [space1WindowA, space1WindowB],
+            onScreenWindowIDs: [801, 802],
+            existingWindowIDs: [801, 802, 803]
+        )
+        let group = try #require(groupCoordinator.createGroup(from: [801, 802]))
+        #expect(presenter.syncRecords.last?.shouldShow == true)
+
+        // Switch to Space 2: kAXWindowsAttribute only returns Space 2's window (803),
+        // while WindowServer still reports 801 & 802 alive across Spaces.
+        catalog.seedForTesting(
+            windows: [space2Window],
+            onScreenWindowIDs: [803],
+            existingWindowIDs: [801, 802, 803]
+        )
+        appCoordinator.pruneClosedGroupedWindows()
+        groupCoordinator.handleActiveSpaceOrDisplayChanged()
+
+        // Group MUST stay intact while its floating shelf hides on Space 2.
+        #expect(groupCoordinator.group(id: group.id) != nil)
+        #expect(groupCoordinator.group(id: group.id)?.tabs.map { $0.windowID } == [801, 802])
+        #expect(presenter.syncRecords.last?.shouldShow == false)
+
+        // Switch back to Space 1: the group's floating shelf reappears immediately.
+        catalog.seedForTesting(
+            windows: [space1WindowA, space1WindowB],
+            onScreenWindowIDs: [801, 802],
+            existingWindowIDs: [801, 802, 803]
+        )
+        groupCoordinator.handleActiveSpaceOrDisplayChanged()
+        #expect(presenter.syncRecords.last?.shouldShow == true)
+
+        // Now actually close window 802 (it disappears from WindowServer across all Spaces).
+        catalog.seedForTesting(
+            windows: [space1WindowA],
+            onScreenWindowIDs: [801],
+            existingWindowIDs: [801, 803]
+        )
+        appCoordinator.pruneClosedGroupedWindows()
+        #expect(groupCoordinator.group(id: group.id) == nil)
+    }
 }
 
 

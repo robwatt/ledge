@@ -37,6 +37,7 @@ final class AppCoordinator {
     private var hotKeyLoopTask: Task<Void, Never>?
     private var screenParametersTask: Task<Void, Never>?
     private var initialRefreshRetryTask: Task<Void, Never>?
+    private var spaceChangeRefreshTask: Task<Void, Never>?
 
     private(set) var isEngineActive = false
     private(set) var isLaunchingProfile = false
@@ -285,6 +286,8 @@ final class AppCoordinator {
     private func stopEngine() {
         initialRefreshRetryTask?.cancel()
         initialRefreshRetryTask = nil
+        spaceChangeRefreshTask?.cancel()
+        spaceChangeRefreshTask = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
         dragLoopTask?.cancel()
@@ -375,14 +378,31 @@ final class AppCoordinator {
         }
     }
 
-    private func pruneClosedGroupedWindows() {
-        let liveIDs = Set(windowCatalog.windows.map(\.windowID))
+    /// Prunes grouped windows that no longer exist anywhere in WindowServer across all Spaces.
+    /// Uses `allExistingWindowIDs()` rather than active-Space AX results so windows parked on
+    /// other virtual desktops are never mistaken for closed windows.
+    func pruneClosedGroupedWindows() {
+        let existingWindowServerIDs = windowCatalog.allExistingWindowIDs()
+        guard !existingWindowServerIDs.isEmpty else { return }
+
         let staleIDs = groupCoordinator.groups
             .flatMap { $0.tabs.map(\.windowID) }
-            .filter { !liveIDs.contains($0) }
+            .filter { !existingWindowServerIDs.contains($0) }
 
         for staleID in staleIDs {
             groupCoordinator.handleWindowDestroyed(windowID: staleID)
+        }
+    }
+
+    private func scheduleSpaceChangeRefresh() {
+        spaceChangeRefreshTask?.cancel()
+        spaceChangeRefreshTask = Task { [weak self] in
+            // Re-sync after the macOS Spaces swipe animation settles so newly on-screen
+            // grouped windows always regain their floating tab shelves.
+            try? await Task.sleep(for: .milliseconds(250))
+            guard let self, !Task.isCancelled, self.isEngineActive else { return }
+            self.windowCatalog.refreshAllWindows()
+            self.groupCoordinator.handleActiveSpaceOrDisplayChanged()
         }
     }
 
@@ -657,10 +677,16 @@ final class AppCoordinator {
 
         case let .windowDestroyed(_, windowID, _):
             if let windowID {
+                // `kAXUIElementDestroyedNotification` also fires for child elements (popovers,
+                // tooltips, sheets) whose `_AXUIElementGetWindow` resolves to their parent window.
+                // Confirm the window is genuinely gone from WindowServer before removing it.
+                let existingIDs = windowCatalog.allExistingWindowIDs()
+                if !existingIDs.isEmpty && existingIDs.contains(windowID) {
+                    return
+                }
                 windowCatalog.removeWindow(windowID: windowID)
                 groupCoordinator.handleWindowDestroyed(windowID: windowID)
             } else {
-                windowCatalog.refreshAllWindows()
                 pruneClosedGroupedWindows()
             }
 
@@ -686,6 +712,7 @@ final class AppCoordinator {
         case .activeSpaceChanged:
             windowCatalog.refreshAllWindows()
             groupCoordinator.handleActiveSpaceOrDisplayChanged()
+            scheduleSpaceChangeRefresh()
         }
     }
 }

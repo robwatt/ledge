@@ -23,15 +23,18 @@ final class WindowCatalog {
 
     private var axWindowsByID: [CGWindowID: AXWindow] = [:]
     private var testingOnScreenZOrder: [CGWindowID: Int]?
+    private var testingExistingWindowIDs: Set<CGWindowID>?
     private let currentProcessPID = ProcessInfo.processInfo.processIdentifier
 
-    /// Seeds synthetic snapshots and on-screen z-order for unit testing without Accessibility IPC.
+    /// Seeds synthetic snapshots, on-screen z-order, and cross-Space existing window IDs for unit testing.
     func seedForTesting(
         windows: [WindowSnapshot],
-        onScreenWindowIDs: [CGWindowID]? = nil
+        onScreenWindowIDs: [CGWindowID]? = nil,
+        existingWindowIDs: Set<CGWindowID>? = nil
     ) {
         self.windows = windows
         self.axWindowsByID = [:]
+        self.testingExistingWindowIDs = existingWindowIDs
         if let onScreenWindowIDs {
             var map: [CGWindowID: Int] = [:]
             for (index, id) in onScreenWindowIDs.enumerated() {
@@ -84,8 +87,15 @@ final class WindowCatalog {
             }
         }
 
+        let liveWindowServerIDs = allExistingWindowIDs()
+        var mergedHandles = discoveredHandles
+        for (windowID, existingHandle) in axWindowsByID
+            where mergedHandles[windowID] == nil && liveWindowServerIDs.contains(windowID) {
+            mergedHandles[windowID] = existingHandle
+        }
+
         windows = discoveredSnapshots
-        axWindowsByID = discoveredHandles
+        axWindowsByID = mergedHandles
         lastRefreshDate = Date()
         Self.logger.debug("Refreshed window catalog: \(discoveredSnapshots.count) standard windows discovered")
     }
@@ -93,6 +103,35 @@ final class WindowCatalog {
     /// Returns the live `AXWindow` handle for a tracked `CGWindowID`, if still known.
     func axWindow(for windowID: CGWindowID) -> AXWindow? {
         axWindowsByID[windowID]
+    }
+
+    /// Returns all normal-layer `CGWindowID`s currently alive in WindowServer across **all** Spaces
+    /// (including inactive virtual desktops and minimized windows).
+    /// Unlike `kAXWindowsAttribute`, this never drops windows on other Spaces, and because it only
+    /// reads window numbers and layers it never requires Screen Recording permission.
+    func allExistingWindowIDs() -> Set<CGWindowID> {
+        if let testingExistingWindowIDs {
+            return testingExistingWindowIDs
+        }
+        if testingOnScreenZOrder != nil {
+            return Set(windows.map(\.windowID))
+        }
+
+        let options: CGWindowListOption = [.excludeDesktopElements]
+        guard let windowInfoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return Set(windows.map(\.windowID))
+        }
+
+        var ids = Set<CGWindowID>()
+        for info in windowInfoList {
+            guard let layerNumber = info[kCGWindowLayer as String] as? NSNumber,
+                  layerNumber.intValue == 0,
+                  let windowNumber = info[kCGWindowNumber as String] as? NSNumber else {
+                continue
+            }
+            ids.insert(CGWindowID(windowNumber.uint32Value))
+        }
+        return ids
     }
 
     /// Returns the front-to-back WindowServer z-order index for all currently on-screen normal-layer windows.
