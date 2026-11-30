@@ -19,7 +19,7 @@ struct LedgeApp: App {
     @NSApplicationDelegateAdaptor(LedgeAppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        MenuBarExtra("Ledge", systemImage: "macwindow.on.rectangle") {
+        MenuBarExtra("Ledge", image: "MenuBarIcon") {
             MenuBarView(coordinator: appDelegate.coordinator)
         }
         .menuBarExtraStyle(.window)

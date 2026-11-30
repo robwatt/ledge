@@ -6,10 +6,11 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack(spacing: 12) {
-                Image(systemName: "macwindow.on.rectangle")
-                    .font(.system(size: 36))
-                    .foregroundStyle(.tint)
+            HStack(spacing: 14) {
+                Image("LedgeIcon")
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 52, height: 52)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Welcome to Ledge")

@@ -56,9 +56,10 @@ struct MenuBarView: View {
 
     private var headerSection: some View {
         HStack(spacing: 10) {
-            Image(systemName: "macwindow.on.rectangle")
-                .font(.title2)
-                .foregroundStyle(.tint)
+            Image("LedgeIcon")
+                .resizable()
+                .interpolation(.high)
+                .frame(width: 28, height: 28)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Ledge")
