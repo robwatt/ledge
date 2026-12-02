@@ -4,6 +4,7 @@ import SwiftUI
 struct MenuBarView: View {
     let coordinator: AppCoordinator
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @State private var selectedWindowIDs: Set<CGWindowID> = []
 
     var body: some View {
@@ -62,8 +63,18 @@ struct MenuBarView: View {
                 .frame(width: 28, height: 28)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Ledge")
-                    .font(.headline)
+                HStack(spacing: 6) {
+                    Text("Ledge")
+                        .font(.headline)
+                    #if DEBUG
+                    Text("DEV")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(.orange.opacity(0.16), in: Capsule())
+                    #endif
+                }
                 Text(statusSubtitle)
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -292,7 +303,9 @@ struct MenuBarView: View {
 
             Spacer()
 
-            SettingsLink {
+            Button {
+                openSettingsWindow()
+            } label: {
                 Label("Settings…", systemImage: "gearshape")
             }
             .buttonStyle(.borderless)
@@ -304,6 +317,45 @@ struct MenuBarView: View {
             .foregroundStyle(.secondary)
         }
         .font(.callout)
+    }
+
+    private func openSettingsWindow() {
+        let openSettingsAction = openSettings
+        NSApp.activate()
+        openSettingsAction()
+
+        // On first launch of an LSUIElement MenuBarExtra app, NSApp activation is asynchronous
+        // and SwiftUI can drop or bury the initial Settings scene open while the popover dismisses.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            NSApp.activate()
+            if let settingsWindow = Self.existingSettingsWindow() {
+                if !settingsWindow.isVisible {
+                    openSettingsAction()
+                }
+                settingsWindow.makeKeyAndOrderFront(nil)
+                settingsWindow.orderFrontRegardless()
+            } else {
+                openSettingsAction()
+                try? await Task.sleep(for: .milliseconds(50))
+                NSApp.activate()
+                if let settingsWindow = Self.existingSettingsWindow() {
+                    settingsWindow.makeKeyAndOrderFront(nil)
+                    settingsWindow.orderFrontRegardless()
+                }
+            }
+        }
+    }
+
+    private static func existingSettingsWindow() -> NSWindow? {
+        NSApp.windows.first { window in
+            guard !(window is NSPanel) else { return false }
+            if let id = window.identifier?.rawValue,
+               id.localizedCaseInsensitiveContains("settings") {
+                return true
+            }
+            return false
+        }
     }
 
     // MARK: - Selection Helpers

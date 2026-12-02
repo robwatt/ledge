@@ -27,6 +27,7 @@ struct TabBarView: View {
     let settings: LedgeSettings
     let actions: TabBarActions
 
+    @Environment(\.colorScheme) private var colorScheme
     @Namespace private var glassNamespace
     @State private var hoveredWindowID: CGWindowID?
     @State private var draggedWindowID: CGWindowID?
@@ -43,19 +44,23 @@ struct TabBarView: View {
     }
 
     /// Maps the 0%–100% shelf opacity setting smoothly from airy clear glass through regular
-    /// Liquid Glass up to a rich frosted surface, applied directly to the shelf container so all
-    /// nested chips render crisply above the glass material.
+    /// Liquid Glass up to a rich frosted surface, tuned for both Light and Dark appearances
+    /// and applied directly to the shelf container so all nested chips render crisply above glass.
     private var outerPillGlass: Glass {
         let opacity = settings.shelfBackgroundOpacity
+        let isDark = colorScheme == .dark
+        let tintBase = isDark ? Color(white: 0.10) : Color(white: 0.98)
+
         if opacity < 0.35 {
-            // 2%–35%: crystal-clear Liquid Glass with a very light adaptive tint.
+            // 2%–35%: crystal-clear Liquid Glass with a subtle theme-adaptive tint.
             let progress = max(0, (opacity - 0.02) / 0.33)
-            return .clear.tint(Color(nsColor: .windowBackgroundColor).opacity(0.08 + 0.18 * progress))
+            let tintAlpha = isDark ? (0.14 + 0.24 * progress) : (0.08 + 0.20 * progress)
+            return .clear.tint(tintBase.opacity(tintAlpha))
         } else {
             // 35%–100%: standard Liquid Glass smoothly building tint opacity up to solid frosted glass.
             let progress = min(1, (opacity - 0.35) / 0.65)
-            let tintAlpha = 0.04 + 0.66 * progress
-            return .regular.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
+            let tintAlpha = isDark ? (0.16 + 0.68 * progress) : (0.06 + 0.64 * progress)
+            return .regular.tint(tintBase.opacity(tintAlpha))
         }
     }
 
@@ -119,11 +124,12 @@ struct TabBarView: View {
     }
 
     private var shelfDragRegion: some View {
-        Capsule(style: .continuous)
+        let isDark = colorScheme == .dark
+        return Capsule(style: .continuous)
             .fill(
                 isDraggingShelf
-                    ? Color.primary.opacity(0.08)
-                    : (isHoveringDragArea ? Color.primary.opacity(0.045) : Color.clear)
+                    ? Color.primary.opacity(isDark ? 0.14 : 0.08)
+                    : (isHoveringDragArea ? Color.primary.opacity(isDark ? 0.08 : 0.045) : Color.clear)
             )
             .frame(minWidth: 16, maxWidth: .infinity, maxHeight: .infinity)
             .padding(.vertical, 2)
@@ -323,13 +329,14 @@ struct TabBarView: View {
             .frame(width: 22, height: 22)
 
         if showsOuterPill {
+            let isDark = colorScheme == .dark
             icon
                 .background {
                     Circle()
-                        .fill(Color.primary.opacity(0.08))
+                        .fill(Color.primary.opacity(isDark ? 0.11 : 0.07))
                         .overlay {
                             Circle()
-                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                                .strokeBorder(Color.primary.opacity(isDark ? 0.16 : 0.12), lineWidth: 0.5)
                         }
                 }
         } else {
@@ -350,6 +357,8 @@ private struct TabChipView: View {
     let onDetach: () -> Void
     let onClose: () -> Void
     let onUngroupAll: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         Group {
@@ -432,45 +441,59 @@ private struct TabChipView: View {
     }
 
     private var standaloneGlassStyle: Glass {
+        let isDark = colorScheme == .dark
         if isDetaching {
-            return .regular.tint(.orange.opacity(0.28)).interactive()
+            return .regular.tint(.orange.opacity(isDark ? 0.36 : 0.28)).interactive()
         } else if isActive {
-            return .regular.tint(.accentColor.opacity(0.26)).interactive()
+            return .regular.tint(.accentColor.opacity(isDark ? 0.34 : 0.26)).interactive()
         } else {
             return .regular.interactive()
         }
     }
 
     private var nestedChipBackground: some View {
-        ZStack {
+        let isDark = colorScheme == .dark
+        return ZStack {
             if isDetaching {
                 Capsule(style: .continuous)
-                    .fill(Color.orange.opacity(0.24))
+                    .fill(Color.orange.opacity(isDark ? 0.32 : 0.24))
                 Capsule(style: .continuous)
-                    .strokeBorder(Color.orange.opacity(0.55), lineWidth: 0.75)
+                    .strokeBorder(Color.orange.opacity(isDark ? 0.65 : 0.55), lineWidth: 0.75)
             } else if isActive {
                 Capsule(style: .continuous)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.84))
+                    .fill(isDark ? Color.white.opacity(0.20) : Color.white.opacity(0.88))
                 Capsule(style: .continuous)
-                    .fill(Color.accentColor.opacity(0.14))
+                    .fill(Color.accentColor.opacity(isDark ? 0.22 : 0.13))
                 Capsule(style: .continuous)
                     .strokeBorder(
                         LinearGradient(
-                            colors: [
-                                Color.white.opacity(0.55),
-                                Color.primary.opacity(0.14),
-                            ],
+                            colors: isDark
+                                ? [Color.white.opacity(0.32), Color.white.opacity(0.10)]
+                                : [Color.white.opacity(0.70), Color.black.opacity(0.12)],
                             startPoint: .top,
                             endPoint: .bottom
                         ),
                         lineWidth: 0.75
                     )
-                    .shadow(color: Color.black.opacity(0.12), radius: 1.5, y: 0.5)
+                    .shadow(
+                        color: Color.black.opacity(isDark ? 0.32 : 0.12),
+                        radius: isDark ? 2.0 : 1.5,
+                        y: 0.5
+                    )
             } else {
                 Capsule(style: .continuous)
-                    .fill(Color.primary.opacity(isHovered ? 0.13 : 0.06))
+                    .fill(
+                        isDark
+                            ? Color.white.opacity(isHovered ? 0.14 : 0.07)
+                            : Color.black.opacity(isHovered ? 0.10 : 0.05)
+                    )
                 Capsule(style: .continuous)
-                    .strokeBorder(Color.primary.opacity(isHovered ? 0.18 : 0.10), lineWidth: 0.5)
+                    .strokeBorder(
+                        isDark
+                            ? Color.white.opacity(isHovered ? 0.22 : 0.12)
+                            : Color.black.opacity(isHovered ? 0.16 : 0.09),
+                        lineWidth: 0.5
+                    )
             }
         }
     }

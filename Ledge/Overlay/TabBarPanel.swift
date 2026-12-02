@@ -38,3 +38,17 @@ final class TabBarPanel: NSPanel {
         false
     }
 }
+
+extension ShelfAppearance {
+    /// Explicit `NSAppearance` override for floating Ledge panels, or `nil` to follow macOS System appearance.
+    var nsAppearance: NSAppearance? {
+        switch self {
+        case .system:
+            nil
+        case .light:
+            NSAppearance(named: .aqua)
+        case .dark:
+            NSAppearance(named: .darkAqua)
+        }
+    }
+}

@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import Testing
@@ -145,6 +146,7 @@ struct LedgeSettingsTests {
         #expect(settings.hoverDwellDuration == 0.35)
         #expect(settings.tabBarHeight == 32.0)
         #expect(settings.shelfBackgroundOpacity == 0.85)
+        #expect(settings.shelfAppearance == .system)
         #expect(settings.isPaused == false)
     }
 
@@ -159,6 +161,7 @@ struct LedgeSettingsTests {
         settings.hoverDwellDuration = 0.6
         settings.tabBarHeight = 36
         settings.shelfBackgroundOpacity = 0.45
+        settings.shelfAppearance = .dark
         settings.isPaused = true
 
         let reloaded = LedgeSettings(defaults: defaults)
@@ -166,7 +169,11 @@ struct LedgeSettingsTests {
         #expect(reloaded.hoverDwellDuration == 0.6)
         #expect(reloaded.tabBarHeight == 36)
         #expect(reloaded.shelfBackgroundOpacity == 0.45)
+        #expect(reloaded.shelfAppearance == .dark)
         #expect(reloaded.isPaused == true)
+
+        reloaded.shelfAppearance = .light
+        #expect(LedgeSettings(defaults: defaults).shelfAppearance == .light)
 
         // Clamps out-of-range opacity values safely.
         reloaded.shelfBackgroundOpacity = 1.8
@@ -179,7 +186,15 @@ struct LedgeSettingsTests {
         #expect(reloaded.hoverDwellDuration == 0.35)
         #expect(reloaded.tabBarHeight == 32.0)
         #expect(reloaded.shelfBackgroundOpacity == 0.85)
+        #expect(reloaded.shelfAppearance == .system)
         #expect(reloaded.isPaused == false)
+    }
+
+    @Test("ShelfAppearance maps cleanly to AppKit NSAppearance overrides")
+    func shelfAppearanceMapping() {
+        #expect(ShelfAppearance.system.nsAppearance == nil)
+        #expect(ShelfAppearance.light.nsAppearance?.name == .aqua)
+        #expect(ShelfAppearance.dark.nsAppearance?.name == .darkAqua)
     }
 }
 

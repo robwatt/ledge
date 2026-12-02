@@ -48,6 +48,7 @@ final class TabBarPanelController: TabBarPresenting {
         }
 
         let entry = panelEntry(for: group, initialFrame: placement.panelAppKitFrame, actions: actions)
+        applyAppearance(to: entry.panel)
         applyFrame(placement.panelAppKitFrame, to: entry.panel)
 
         if shouldShow, group.activeWindowID != 0 {
@@ -89,6 +90,14 @@ final class TabBarPanelController: TabBarPresenting {
 
     // MARK: - Private Helpers
 
+    private func applyAppearance(to panel: NSPanel) {
+        let targetAppearance = settings.shelfAppearance.nsAppearance
+        if panel.appearance?.name != targetAppearance?.name {
+            panel.appearance = targetAppearance
+            panel.contentView?.needsDisplay = true
+        }
+    }
+
     private func applyFrame(_ targetFrame: CGRect, to panel: NSPanel) {
         let current = panel.frame
         let sameOrigin = abs(current.origin.x - targetFrame.origin.x) < 0.25
@@ -117,6 +126,7 @@ final class TabBarPanelController: TabBarPresenting {
         }
 
         let panel = TabBarPanel(contentRect: initialFrame)
+        applyAppearance(to: panel)
         let hostingView = NSHostingView(
             rootView: TabBarView(group: group, settings: settings, actions: actions)
         )

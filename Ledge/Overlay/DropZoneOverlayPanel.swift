@@ -13,14 +13,20 @@ protocol DropZonePresenting: AnyObject {
 /// over a valid Drag-to-Group target.
 @MainActor
 final class DropZoneOverlayController: DropZonePresenting {
+    private let settings: LedgeSettings
     private var panel: NSPanel?
     private var hostingView: NSHostingView<DropZoneBannerView>?
     private var currentMatch: DragTargetMatch?
+
+    init(settings: LedgeSettings? = nil) {
+        self.settings = settings ?? LedgeSettings()
+    }
 
     func show(match: DragTargetMatch) {
         let previewFrame = match.previewPlacement.panelAppKitFrame
 
         if currentMatch == match, let panel, panel.isVisible {
+            applyAppearance(to: panel)
             return
         }
         currentMatch = match
@@ -56,6 +62,7 @@ final class DropZoneOverlayController: DropZonePresenting {
             overlayPanel = newPanel
         }
 
+        applyAppearance(to: overlayPanel)
         if overlayPanel.frame != previewFrame {
             overlayPanel.setFrame(previewFrame, display: true, animate: false)
         }
@@ -65,6 +72,14 @@ final class DropZoneOverlayController: DropZonePresenting {
     func hide() {
         currentMatch = nil
         panel?.orderOut(nil)
+    }
+
+    private func applyAppearance(to panel: NSPanel) {
+        let targetAppearance = settings.shelfAppearance.nsAppearance
+        if panel.appearance?.name != targetAppearance?.name {
+            panel.appearance = targetAppearance
+            panel.contentView?.needsDisplay = true
+        }
     }
 }
 

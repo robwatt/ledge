@@ -36,6 +36,29 @@ enum DragToGroupMode: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// Controls the color appearance of Ledge's floating tab shelf and nested tab pills.
+enum ShelfAppearance: String, CaseIterable, Identifiable, Sendable {
+    /// Automatically follows macOS System Light / Dark appearance.
+    case system
+    /// Always renders the floating shelf and pills in Light appearance.
+    case light
+    /// Always renders the floating shelf and pills in Dark appearance.
+    case dark
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .system:
+            "System"
+        case .light:
+            "Light"
+        case .dark:
+            "Dark"
+        }
+    }
+}
+
 /// Persistent user configuration for Ledge.
 @Observable
 @MainActor
@@ -45,6 +68,7 @@ final class LedgeSettings {
         static let hoverDwellDuration = "ledge.hoverDwellDuration"
         static let tabBarHeight = "ledge.tabBarHeight"
         static let shelfBackgroundOpacity = "ledge.shelfBackgroundOpacity"
+        static let shelfAppearance = "ledge.shelfAppearance"
         static let isPaused = "ledge.isPaused"
         static let globalShortcutsEnabled = "ledge.globalShortcutsEnabled"
         static let syncMinimizeForGroup = "ledge.syncMinimizeForGroup"
@@ -84,6 +108,13 @@ final class LedgeSettings {
                 return
             }
             defaults.set(shelfBackgroundOpacity, forKey: Keys.shelfBackgroundOpacity)
+        }
+    }
+
+    /// Appearance mode (`system`, `light`, or `dark`) for the floating tab shelf and pills.
+    var shelfAppearance: ShelfAppearance {
+        didSet {
+            defaults.set(shelfAppearance.rawValue, forKey: Keys.shelfAppearance)
         }
     }
 
@@ -148,6 +179,13 @@ final class LedgeSettings {
             self.shelfBackgroundOpacity = min(max(defaults.double(forKey: Keys.shelfBackgroundOpacity), 0.0), 1.0)
         } else {
             self.shelfBackgroundOpacity = 0.85
+        }
+
+        if let rawAppearance = defaults.string(forKey: Keys.shelfAppearance),
+           let storedAppearance = ShelfAppearance(rawValue: rawAppearance) {
+            self.shelfAppearance = storedAppearance
+        } else {
+            self.shelfAppearance = .system
         }
 
         self.isPaused = defaults.bool(forKey: Keys.isPaused)
@@ -221,6 +259,7 @@ final class LedgeSettings {
         hoverDwellDuration = 0.35
         tabBarHeight = 32.0
         shelfBackgroundOpacity = 0.85
+        shelfAppearance = .system
         isPaused = false
         globalShortcutsEnabled = true
         syncMinimizeForGroup = true

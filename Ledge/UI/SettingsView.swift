@@ -37,7 +37,7 @@ struct SettingsView: View {
                     Label("Saved Groups", systemImage: "bookmark")
                 }
         }
-        .frame(width: 520, height: 420)
+        .frame(width: 520, height: 460)
         .onAppear {
             coordinator.permissions.refreshStatus()
         }
@@ -82,6 +82,13 @@ private struct GeneralSettingsTab: View {
             }
 
             Section("Tab Shelf & Window Behavior") {
+                Picker("Appearance", selection: $settings.shelfAppearance) {
+                    ForEach(ShelfAppearance.allCases) { appearance in
+                        Text(appearance.displayName).tag(appearance)
+                    }
+                }
+                .pickerStyle(.segmented)
+
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
                         Text("Tab Shelf Height")
@@ -143,6 +150,9 @@ private struct GeneralSettingsTab: View {
         }
         .formStyle(.grouped)
         .onChange(of: settings.tabBarHeight) { _, _ in
+            onLayoutPreferenceChanged()
+        }
+        .onChange(of: settings.shelfAppearance) { _, _ in
             onLayoutPreferenceChanged()
         }
     }

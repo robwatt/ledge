@@ -103,7 +103,7 @@ final class AppCoordinator {
         self.observerManager = resolvedObserver
         self.dragMonitor = dragMonitor ?? DragMonitor()
         self.hotKeyManager = hotKeyManager ?? HotKeyManager()
-        self.dropZonePresenter = dropZonePresenter ?? DropZoneOverlayController()
+        self.dropZonePresenter = dropZonePresenter ?? DropZoneOverlayController(settings: resolvedSettings)
         self.groupCoordinator = groupCoordinator ?? GroupCoordinator(
             windowCatalog: resolvedCatalog,
             settings: resolvedSettings
