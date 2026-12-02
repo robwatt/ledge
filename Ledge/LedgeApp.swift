@@ -12,6 +12,10 @@ final class LedgeAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         coordinator.start()
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        coordinator.shutdown()
+    }
 }
 
 @main

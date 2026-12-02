@@ -17,6 +17,7 @@ enum AXWindowEvent: Sendable {
     case applicationLaunched(pid: pid_t)
     case applicationTerminated(pid: pid_t)
     case applicationActivated(pid: pid_t)
+    case applicationUnhidden(pid: pid_t)
     case activeSpaceChanged
 }
 
@@ -246,12 +247,21 @@ final class AXObserverManager {
             }
         }
 
+        let unhideTask = Task {
+            for await notification in center.notifications(named: NSWorkspace.didUnhideApplicationNotification) {
+                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                    continue
+                }
+                continuation.yield(.applicationUnhidden(pid: app.processIdentifier))
+            }
+        }
+
         let spaceTask = Task {
             for await _ in center.notifications(named: NSWorkspace.activeSpaceDidChangeNotification) {
                 continuation.yield(.activeSpaceChanged)
             }
         }
 
-        workspaceTasks = [launchTask, terminateTask, activateTask, spaceTask]
+        workspaceTasks = [launchTask, terminateTask, activateTask, unhideTask, spaceTask]
     }
 }

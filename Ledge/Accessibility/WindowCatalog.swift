@@ -24,17 +24,21 @@ final class WindowCatalog {
     private var axWindowsByID: [CGWindowID: AXWindow] = [:]
     private var testingOnScreenZOrder: [CGWindowID: Int]?
     private var testingExistingWindowIDs: Set<CGWindowID>?
+    private var testingLiveWindowIDsByPID: [pid_t: Set<CGWindowID>]?
     private let currentProcessPID = ProcessInfo.processInfo.processIdentifier
 
-    /// Seeds synthetic snapshots, on-screen z-order, and cross-Space existing window IDs for unit testing.
+    /// Seeds synthetic snapshots, on-screen z-order, cross-Space existing window IDs, and
+    /// per-PID live WindowServer IDs for unit testing.
     func seedForTesting(
         windows: [WindowSnapshot],
         onScreenWindowIDs: [CGWindowID]? = nil,
-        existingWindowIDs: Set<CGWindowID>? = nil
+        existingWindowIDs: Set<CGWindowID>? = nil,
+        liveWindowIDsByPID: [pid_t: Set<CGWindowID>]? = nil
     ) {
         self.windows = windows
         self.axWindowsByID = [:]
         self.testingExistingWindowIDs = existingWindowIDs
+        self.testingLiveWindowIDsByPID = liveWindowIDsByPID
         if let onScreenWindowIDs {
             var map: [CGWindowID: Int] = [:]
             for (index, id) in onScreenWindowIDs.enumerated() {
@@ -88,9 +92,15 @@ final class WindowCatalog {
         }
 
         let liveWindowServerIDs = allExistingWindowIDs()
+        let hiddenRunningPIDs = Set(
+            NSWorkspace.shared.runningApplications
+                .filter { !$0.isTerminated && $0.isHidden }
+                .map(\.processIdentifier)
+        )
         var mergedHandles = discoveredHandles
         for (windowID, existingHandle) in axWindowsByID
-            where mergedHandles[windowID] == nil && liveWindowServerIDs.contains(windowID) {
+            where mergedHandles[windowID] == nil
+            && (liveWindowServerIDs.contains(windowID) || hiddenRunningPIDs.contains(existingHandle.pid)) {
             mergedHandles[windowID] = existingHandle
         }
 
@@ -103,6 +113,73 @@ final class WindowCatalog {
     /// Returns the live `AXWindow` handle for a tracked `CGWindowID`, if still known.
     func axWindow(for windowID: CGWindowID) -> AXWindow? {
         axWindowsByID[windowID]
+    }
+
+    /// Queries WindowServer's live compositor bounds for a single `CGWindowID` in AX coordinates
+    /// (top-left origin). Much faster than Accessibility IPC (~0.1 ms) and never requires
+    /// Screen Recording permission because `kCGWindowName` is not accessed.
+    func liveWindowServerAXFrame(for windowID: CGWindowID) -> CGRect? {
+        if testingOnScreenZOrder != nil {
+            return windows.first(where: { $0.windowID == windowID })?.axFrame
+        }
+        guard let list = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let info = list.first,
+              let boundsDict = info[kCGWindowBounds as String] as? NSDictionary else {
+            return nil
+        }
+        var rect = CGRect.zero
+        guard CGRectMakeWithDictionaryRepresentation(boundsDict, &rect),
+              rect.width > 0,
+              rect.height > 0 else {
+            return nil
+        }
+        return rect
+    }
+
+    /// Returns all normal-layer WindowServer `CGWindowID`s owned by `pid` across **all** Spaces
+    /// (including other virtual desktops, full-screen Spaces, and windows not yet in `windows`),
+    /// filtering out tiny helper windows and zero-alpha sentinel windows.
+    /// Returns `nil` if WindowServer cannot be queried so callers can fail safe.
+    func liveWindowIDs(for pid: pid_t) -> Set<CGWindowID>? {
+        if let testingLiveWindowIDsByPID {
+            return testingLiveWindowIDsByPID[pid] ?? []
+        }
+        if testingOnScreenZOrder != nil || testingExistingWindowIDs != nil {
+            return Set(windows.filter { $0.pid == pid }.map(\.windowID))
+        }
+
+        let options: CGWindowListOption = [.excludeDesktopElements]
+        guard let windowInfoList = CGWindowListCopyWindowInfo(options, kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+
+        var ids = Set<CGWindowID>()
+        for info in windowInfoList {
+            guard let ownerPID = info[kCGWindowOwnerPID as String] as? NSNumber,
+                  pid_t(ownerPID.int32Value) == pid,
+                  let layerNumber = info[kCGWindowLayer as String] as? NSNumber,
+                  layerNumber.intValue == 0,
+                  let windowNumber = info[kCGWindowNumber as String] as? NSNumber else {
+                continue
+            }
+
+            if let alphaNumber = info[kCGWindowAlpha as String] as? NSNumber,
+               alphaNumber.doubleValue <= 0.01 {
+                continue
+            }
+
+            if let boundsDict = info[kCGWindowBounds as String] as? NSDictionary {
+                var rect = CGRect.zero
+                if CGRectMakeWithDictionaryRepresentation(boundsDict, &rect),
+                   rect.width < Self.minimumManageableDimension
+                    || rect.height < Self.minimumManageableDimension {
+                    continue
+                }
+            }
+
+            ids.insert(CGWindowID(windowNumber.uint32Value))
+        }
+        return ids
     }
 
     /// Returns all normal-layer `CGWindowID`s currently alive in WindowServer across **all** Spaces

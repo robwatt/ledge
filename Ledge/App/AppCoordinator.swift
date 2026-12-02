@@ -1,6 +1,35 @@
 import AppKit
 import Foundation
 import Observation
+import QuartzCore
+
+/// Runs a display-synchronized `CADisplayLink` callback exclusively while a grouped window
+/// is being dragged so the floating tab shelf tracks WindowServer's live compositor position
+/// at 60/120Hz with zero idle CPU overhead.
+@MainActor
+private final class DragDisplayLinkDriver: NSObject {
+    private var displayLink: CADisplayLink?
+    private var onTick: (@MainActor () -> Void)?
+
+    func start(onTick: @escaping @MainActor () -> Void) {
+        stop()
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        self.onTick = onTick
+        let link = screen.displayLink(target: self, selector: #selector(handleTick))
+        link.add(to: .main, forMode: .common)
+        self.displayLink = link
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        onTick = nil
+    }
+
+    @objc private func handleTick() {
+        onTick?()
+    }
+}
 
 /// Central application coordinator connecting user settings, Accessibility permissions,
 /// live window discovery, AX event observation, tab grouping, Drag-to-Group, global hotkeys,
@@ -12,10 +41,14 @@ final class AppCoordinator {
         let windowID: CGWindowID
         let initialAXFrame: CGRect
         var lastSeenAXFrame: CGRect
+        var lastPresentedAXFrame: CGRect
+        var dragCursorOffset: CGSize?
+        var lastPredictionTimestamp: TimeInterval?
         var isMovingWindow: Bool
         var didFrameChange: Bool
         var lastCursorAXPoint: CGPoint
         var lastOptionPressed: Bool
+        let cachedDisplays: [DisplayMetrics]
     }
 
     let settings: LedgeSettings
@@ -27,6 +60,7 @@ final class AppCoordinator {
     private let dragMonitor: DragMonitor
     private let hotKeyManager: HotKeyManager
     private let dropZonePresenter: any DropZonePresenting
+    private let dragDisplayLink = DragDisplayLinkDriver()
 
     private var dragEngine = DragToGroupEngine()
     private var activeDragSession: ActiveDragSession?
@@ -38,6 +72,7 @@ final class AppCoordinator {
     private var screenParametersTask: Task<Void, Never>?
     private var initialRefreshRetryTask: Task<Void, Never>?
     private var spaceChangeRefreshTask: Task<Void, Never>?
+    private var deferredPruneTask: Task<Void, Never>?
 
     private(set) var isEngineActive = false
     private(set) var isLaunchingProfile = false
@@ -88,6 +123,12 @@ final class AppCoordinator {
         } else {
             permissions.startPollingUntilGranted()
         }
+    }
+
+    /// Cleanly tears down observers, display links, and unhides any applications hidden by Ledge.
+    func shutdown() {
+        stopEngine()
+        groupCoordinator.unhideAllManagedApps()
     }
 
     /// Toggles pause state and starts/stops the Accessibility observation engine accordingly.
@@ -288,6 +329,8 @@ final class AppCoordinator {
         initialRefreshRetryTask = nil
         spaceChangeRefreshTask?.cancel()
         spaceChangeRefreshTask = nil
+        deferredPruneTask?.cancel()
+        deferredPruneTask = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
         dragLoopTask?.cancel()
@@ -380,17 +423,43 @@ final class AppCoordinator {
 
     /// Prunes grouped windows that no longer exist anywhere in WindowServer across all Spaces.
     /// Uses `allExistingWindowIDs()` rather than active-Space AX results so windows parked on
-    /// other virtual desktops are never mistaken for closed windows.
+    /// other virtual desktops are never mistaken for closed windows, and skips apps intentionally
+    /// hidden by Ledge while they remain running.
     func pruneClosedGroupedWindows() {
         let existingWindowServerIDs = windowCatalog.allExistingWindowIDs()
         guard !existingWindowServerIDs.isEmpty else { return }
 
         let staleIDs = groupCoordinator.groups
-            .flatMap { $0.tabs.map(\.windowID) }
-            .filter { !existingWindowServerIDs.contains($0) }
+            .flatMap(\.tabs)
+            .filter { tab in
+                if groupCoordinator.isPIDProtectedFromPruning(tab.pid) {
+                    if let app = NSRunningApplication(processIdentifier: tab.pid), !app.isTerminated {
+                        return false
+                    }
+                }
+                return !existingWindowServerIDs.contains(tab.windowID)
+            }
+            .map(\.windowID)
 
         for staleID in staleIDs {
+            windowCatalog.removeWindow(windowID: staleID)
             groupCoordinator.handleWindowDestroyed(windowID: staleID)
+        }
+    }
+
+    private func scheduleDeferredPrune() {
+        deferredPruneTask?.cancel()
+        deferredPruneTask = Task { [weak self] in
+            for delay in [Duration.milliseconds(150), Duration.milliseconds(400)] {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled, let self, self.isEngineActive else { return }
+                let hadGroups = !self.groupCoordinator.groups.isEmpty
+                self.pruneClosedGroupedWindows()
+                if hadGroups {
+                    self.windowCatalog.refreshAllWindows()
+                    self.groupCoordinator.refreshAllPanels()
+                }
+            }
         }
     }
 
@@ -410,10 +479,29 @@ final class AppCoordinator {
 
     private func handle(mouseEvent: GlobalMouseEvent) {
         guard isEngineActive else { return }
+
         if groupCoordinator.isShelfDragActive {
-            cancelActiveDragSession()
-            return
+            switch mouseEvent.kind {
+            case .leftMouseDown:
+                // A brand-new mouse-down proves any previous shelf drag gesture ended without
+                // delivering SwiftUI's `onEnded`; clear stale state so Drag-to-Group never wedges.
+                groupCoordinator.cancelAllShelfDrags()
+            case .leftMouseUp:
+                cancelActiveDragSession()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(60))
+                    guard let self else { return }
+                    if self.groupCoordinator.isShelfDragActive && NSEvent.pressedMouseButtons == 0 {
+                        self.groupCoordinator.cancelAllShelfDrags()
+                    }
+                }
+                return
+            case .leftMouseDragged, .flagsChanged:
+                cancelActiveDragSession()
+                return
+            }
         }
+
         let displays = DisplayMetrics.currentScreens()
         guard let primaryHeight = displays.first?.primaryScreenHeight else { return }
         let cursorAXPoint = CoordinateConverter.appKitPointToAX(
@@ -423,9 +511,16 @@ final class AppCoordinator {
 
         switch mouseEvent.kind {
         case .leftMouseDown:
+            // Ignore clicks landing on Ledge's own visible interactive panels/windows (e.g. tab shelf,
+            // menu popover, settings) so clicking pill buttons never starts a bogus window drag session.
+            if isPointInsideOwnInteractiveWindow(mouseEvent.appKitLocation) {
+                cancelActiveDragSession()
+                return
+            }
             beginDragSessionIfNeeded(
                 at: cursorAXPoint,
-                isOptionPressed: mouseEvent.isOptionPressed
+                isOptionPressed: mouseEvent.isOptionPressed,
+                displays: displays
             )
 
         case .leftMouseDragged:
@@ -443,7 +538,7 @@ final class AppCoordinator {
             if session.isMovingWindow {
                 evaluateDropTarget(
                     for: session,
-                    displays: displays,
+                    displays: session.cachedDisplays,
                     now: mouseEvent.timestamp
                 )
             }
@@ -455,28 +550,103 @@ final class AppCoordinator {
 
     private func beginDragSessionIfNeeded(
         at cursorAXPoint: CGPoint,
-        isOptionPressed: Bool
+        isOptionPressed: Bool,
+        displays: [DisplayMetrics]
     ) {
         cancelActiveDragSession()
 
         let onScreen = windowCatalog.currentOnScreenZOrder()
-        guard let targetSnapshot = topMostManageableWindow(
+        var resolvedTarget = topMostManageableWindow(
             containing: cursorAXPoint,
             onScreenZOrder: onScreen
-        ) else {
+        )
+        if resolvedTarget == nil {
+            // Recover automatically if a newly unhidden or newly opened window wasn't cached yet.
+            windowCatalog.refreshAllWindows()
+            resolvedTarget = topMostManageableWindow(
+                containing: cursorAXPoint,
+                onScreenZOrder: windowCatalog.currentOnScreenZOrder()
+            )
+        }
+        guard let targetSnapshot = resolvedTarget else {
             return
         }
 
-        let liveFrame = windowCatalog.axWindow(for: targetSnapshot.windowID)?.axFrame ?? targetSnapshot.axFrame
+        let liveFrame = windowCatalog.liveWindowServerAXFrame(for: targetSnapshot.windowID)
+            ?? windowCatalog.axWindow(for: targetSnapshot.windowID)?.axFrame
+            ?? targetSnapshot.axFrame
         activeDragSession = ActiveDragSession(
             windowID: targetSnapshot.windowID,
             initialAXFrame: liveFrame,
             lastSeenAXFrame: liveFrame,
+            lastPresentedAXFrame: liveFrame,
+            dragCursorOffset: nil,
+            lastPredictionTimestamp: nil,
             isMovingWindow: false,
             didFrameChange: false,
             lastCursorAXPoint: cursorAXPoint,
-            lastOptionPressed: isOptionPressed
+            lastOptionPressed: isOptionPressed,
+            cachedDisplays: displays
         )
+
+        // Drive 60/120Hz WindowServer compositor tracking while dragging a grouped window so the
+        // floating tab shelf and any visible siblings track with zero perceptible lag.
+        if let group = groupCoordinator.group(containing: targetSnapshot.windowID),
+           group.activeWindowID == targetSnapshot.windowID {
+            dragDisplayLink.start { [weak self] in
+                self?.pollDraggedWindowFrame()
+            }
+        }
+    }
+
+    private func pollDraggedWindowFrame() {
+        guard var session = activeDragSession else {
+            dragDisplayLink.stop()
+            return
+        }
+        guard let liveFrame = windowCatalog.liveWindowServerAXFrame(for: session.windowID) else {
+            return
+        }
+
+        if liveFrame != session.lastSeenAXFrame {
+            session.lastSeenAXFrame = liveFrame
+            session.lastPresentedAXFrame = liveFrame
+            session.lastPredictionTimestamp = nil
+            session.didFrameChange = true
+            if !session.isMovingWindow {
+                session.isMovingWindow = DragToGroupEngine.isWindowMoveDrag(
+                    initialAXFrame: session.initialAXFrame,
+                    currentAXFrame: liveFrame
+                )
+            }
+            if session.isMovingWindow && isPureMoveFrame(liveFrame, initialFrame: session.initialAXFrame) {
+                session.dragCursorOffset = CGSize(
+                    width: liveFrame.origin.x - session.lastCursorAXPoint.x,
+                    height: liveFrame.origin.y - session.lastCursorAXPoint.y
+                )
+            } else {
+                session.dragCursorOffset = nil
+            }
+            activeDragSession = session
+            groupCoordinator.handleFastDragFrameUpdate(
+                windowID: session.windowID,
+                axFrame: liveFrame,
+                displays: session.cachedDisplays
+            )
+        } else if let predictedAt = session.lastPredictionTimestamp,
+                  ProcessInfo.processInfo.systemUptime - predictedAt > 0.025,
+                  session.lastPresentedAXFrame != liveFrame {
+            // Target window stopped moving (e.g. clamped at screen edge or menu bar);
+            // reconcile the shelf back to the authoritative WindowServer frame.
+            session.lastPresentedAXFrame = liveFrame
+            session.lastPredictionTimestamp = nil
+            activeDragSession = session
+            groupCoordinator.updatePanelForPredictedDragFrame(
+                windowID: session.windowID,
+                axFrame: liveFrame,
+                displays: session.cachedDisplays
+            )
+        }
     }
 
     private func updateActiveDragSession(
@@ -489,26 +659,73 @@ final class AppCoordinator {
         session.lastCursorAXPoint = cursorAXPoint
         session.lastOptionPressed = isOptionPressed
 
-        if let liveFrame = windowCatalog.axWindow(for: session.windowID)?.axFrame {
-            if liveFrame != session.lastSeenAXFrame {
-                session.lastSeenAXFrame = liveFrame
-                session.didFrameChange = true
-                groupCoordinator.handleLiveDragFrameUpdate(windowID: session.windowID, axFrame: liveFrame)
-            }
-
+        if let liveFrame = windowCatalog.liveWindowServerAXFrame(for: session.windowID)
+            ?? windowCatalog.axWindow(for: session.windowID)?.axFrame {
             if !session.isMovingWindow {
                 session.isMovingWindow = DragToGroupEngine.isWindowMoveDrag(
                     initialAXFrame: session.initialAXFrame,
                     currentAXFrame: liveFrame
                 )
             }
+
+            let isPureMove = session.isMovingWindow
+                && isPureMoveFrame(liveFrame, initialFrame: session.initialAXFrame)
+
+            if liveFrame != session.lastSeenAXFrame {
+                session.lastSeenAXFrame = liveFrame
+                session.lastPresentedAXFrame = liveFrame
+                session.lastPredictionTimestamp = nil
+                session.didFrameChange = true
+                session.dragCursorOffset = isPureMove
+                    ? CGSize(
+                        width: liveFrame.origin.x - cursorAXPoint.x,
+                        height: liveFrame.origin.y - cursorAXPoint.y
+                    )
+                    : nil
+                groupCoordinator.handleFastDragFrameUpdate(
+                    windowID: session.windowID,
+                    axFrame: liveFrame,
+                    displays: session.cachedDisplays
+                )
+            } else if isPureMove, let offset = session.dragCursorOffset {
+                // WindowServer hasn't composited the target app's response to this mouse event yet.
+                // Advance the shelf along the calibrated cursor delta (bounded to avoid overshoot
+                // if the window hits a display edge) and reconcile on the next CADisplayLink tick.
+                let rawDeltaX = (cursorAXPoint.x + offset.width) - liveFrame.origin.x
+                let rawDeltaY = (cursorAXPoint.y + offset.height) - liveFrame.origin.y
+                let maxPredictionLead: CGFloat = 48
+                let clampedDeltaX = min(max(rawDeltaX, -maxPredictionLead), maxPredictionLead)
+                let clampedDeltaY = min(max(rawDeltaY, -maxPredictionLead), maxPredictionLead)
+                let predictedFrame = CGRect(
+                    x: liveFrame.origin.x + clampedDeltaX,
+                    y: liveFrame.origin.y + clampedDeltaY,
+                    width: liveFrame.width,
+                    height: liveFrame.height
+                )
+                if predictedFrame != session.lastPresentedAXFrame {
+                    session.lastPresentedAXFrame = predictedFrame
+                    session.lastPredictionTimestamp = now
+                    groupCoordinator.updatePanelForPredictedDragFrame(
+                        windowID: session.windowID,
+                        axFrame: predictedFrame,
+                        displays: session.cachedDisplays
+                    )
+                }
+            } else if !isPureMove {
+                session.dragCursorOffset = nil
+            }
         }
 
         activeDragSession = session
 
         if session.isMovingWindow {
-            evaluateDropTarget(for: session, displays: displays, now: now)
+            evaluateDropTarget(for: session, displays: session.cachedDisplays, now: now)
         }
+    }
+
+    private func isPureMoveFrame(_ currentFrame: CGRect, initialFrame: CGRect) -> Bool {
+        abs(currentFrame.width - initialFrame.width) <= 0.5
+            && abs(currentFrame.height - initialFrame.height) <= 0.5
     }
 
     private func evaluateDropTarget(
@@ -583,19 +800,34 @@ final class AppCoordinator {
             )
         } else if session.didFrameChange,
                   let group = groupCoordinator.group(containing: session.windowID) {
-            if let finalFrame = windowCatalog.axWindow(for: session.windowID)?.axFrame {
-                groupCoordinator.handleLiveDragFrameUpdate(windowID: session.windowID, axFrame: finalFrame)
+            if let finalFrame = windowCatalog.liveWindowServerAXFrame(for: session.windowID)
+                ?? windowCatalog.axWindow(for: session.windowID)?.axFrame {
+                groupCoordinator.handleFastDragFrameUpdate(
+                    windowID: session.windowID,
+                    axFrame: finalFrame,
+                    displays: session.cachedDisplays
+                )
             }
             groupCoordinator.flushDeferredSync(for: group.id)
         }
     }
 
     private func cancelActiveDragSession() {
+        dragDisplayLink.stop()
         dwellTimerTask?.cancel()
         dwellTimerTask = nil
         activeDragSession = nil
         dragEngine.reset()
         dropZonePresenter.hide()
+    }
+
+    private func isPointInsideOwnInteractiveWindow(_ appKitPoint: CGPoint) -> Bool {
+        NSApp?.windows.contains { window in
+            window.isVisible
+                && !window.ignoresMouseEvents
+                && window.alphaValue > 0.01
+                && window.frame.contains(appKitPoint)
+        } ?? false
     }
 
     private func topMostManageableWindow(
@@ -614,7 +846,9 @@ final class AppCoordinator {
             }
 
         return onScreenCandidates.first { snapshot in
-            let frame = windowCatalog.axWindow(for: snapshot.windowID)?.axFrame ?? snapshot.axFrame
+            let frame = windowCatalog.liveWindowServerAXFrame(for: snapshot.windowID)
+                ?? windowCatalog.axWindow(for: snapshot.windowID)?.axFrame
+                ?? snapshot.axFrame
             return frame.contains(axPoint)
         }
     }
@@ -626,28 +860,42 @@ final class AppCoordinator {
 
         switch event {
         case let .windowMoved(pid, windowID, elementRef):
-            windowCatalog.updateWindow(from: elementRef.element, pid: pid)
             let axWindow = AXWindow(element: elementRef.element, pid: pid)
-            if let id = windowID ?? axWindow.windowID, let axFrame = axWindow.axFrame {
-                if activeDragSession?.windowID == id {
-                    groupCoordinator.handleLiveDragFrameUpdate(windowID: id, axFrame: axFrame)
-                } else {
+            guard let id = windowID ?? axWindow.windowID else { return }
+            if let session = activeDragSession, session.windowID == id {
+                // Avoid expensive synchronous multi-attribute AX scans on `@MainActor` mid-drag;
+                // rely on WindowServer's sub-millisecond compositor bounds instead.
+                if let liveFrame = windowCatalog.liveWindowServerAXFrame(for: id) {
+                    groupCoordinator.handleFastDragFrameUpdate(
+                        windowID: id,
+                        axFrame: liveFrame,
+                        displays: session.cachedDisplays
+                    )
+                }
+            } else {
+                windowCatalog.updateWindow(from: elementRef.element, pid: pid)
+                if let axFrame = windowCatalog.liveWindowServerAXFrame(for: id) ?? axWindow.axFrame {
                     groupCoordinator.handleWindowMovedOrResized(windowID: id, axFrame: axFrame)
                 }
             }
 
         case let .windowResized(pid, windowID, elementRef):
-            windowCatalog.updateWindow(from: elementRef.element, pid: pid)
             let axWindow = AXWindow(element: elementRef.element, pid: pid)
-            if let id = windowID ?? axWindow.windowID {
+            guard let id = windowID ?? axWindow.windowID else { return }
+            if let session = activeDragSession, session.windowID == id {
+                if let liveFrame = windowCatalog.liveWindowServerAXFrame(for: id) {
+                    groupCoordinator.handleFastDragFrameUpdate(
+                        windowID: id,
+                        axFrame: liveFrame,
+                        displays: session.cachedDisplays
+                    )
+                }
+            } else {
+                windowCatalog.updateWindow(from: elementRef.element, pid: pid)
                 if axWindow.isFullScreen {
                     groupCoordinator.handleWindowFullScreenChanged(windowID: id, isFullScreen: true)
-                } else if let axFrame = axWindow.axFrame {
-                    if activeDragSession?.windowID == id {
-                        groupCoordinator.handleLiveDragFrameUpdate(windowID: id, axFrame: axFrame)
-                    } else {
-                        groupCoordinator.handleWindowMovedOrResized(windowID: id, axFrame: axFrame)
-                    }
+                } else if let axFrame = windowCatalog.liveWindowServerAXFrame(for: id) ?? axWindow.axFrame {
+                    groupCoordinator.handleWindowMovedOrResized(windowID: id, axFrame: axFrame)
                 }
             }
 
@@ -674,14 +922,18 @@ final class AppCoordinator {
 
         case let .windowCreated(pid, _, elementRef):
             windowCatalog.updateWindow(from: elementRef.element, pid: pid)
+            groupCoordinator.handleWindowCreated(pid: pid)
 
         case let .windowDestroyed(_, windowID, _):
             if let windowID {
                 // `kAXUIElementDestroyedNotification` also fires for child elements (popovers,
-                // tooltips, sheets) whose `_AXUIElementGetWindow` resolves to their parent window.
-                // Confirm the window is genuinely gone from WindowServer before removing it.
+                // tooltips, sheets) whose `_AXUIElementGetWindow` resolves to their parent window,
+                // and for Chromium windows slightly before WindowServer finishes tearing them down.
                 let existingIDs = windowCatalog.allExistingWindowIDs()
                 if !existingIDs.isEmpty && existingIDs.contains(windowID) {
+                    if groupCoordinator.group(containing: windowID) != nil {
+                        scheduleDeferredPrune()
+                    }
                     return
                 }
                 windowCatalog.removeWindow(windowID: windowID)
@@ -697,6 +949,9 @@ final class AppCoordinator {
         case let .focusedWindowChanged(pid, windowID, elementRef),
              let .mainWindowChanged(pid, windowID, elementRef):
             windowCatalog.refreshAllWindows()
+            if !groupCoordinator.groups.isEmpty {
+                pruneClosedGroupedWindows()
+            }
             let axWindow = AXWindow(element: elementRef.element, pid: pid)
             if let id = windowID ?? axWindow.windowID {
                 groupCoordinator.handleWindowFocused(windowID: id)
@@ -704,8 +959,19 @@ final class AppCoordinator {
                 groupCoordinator.refreshAllPanels()
             }
 
-        case .applicationLaunched,
-             .applicationActivated:
+        case let .applicationUnhidden(pid):
+            if !groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: pid) {
+                windowCatalog.refreshAllWindows()
+                groupCoordinator.refreshAllPanels()
+            }
+
+        case let .applicationActivated(pid):
+            if !groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: pid) {
+                windowCatalog.refreshAllWindows()
+                groupCoordinator.refreshAllPanels()
+            }
+
+        case .applicationLaunched:
             windowCatalog.refreshAllWindows()
             groupCoordinator.refreshAllPanels()
 

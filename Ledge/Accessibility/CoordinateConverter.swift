@@ -118,12 +118,19 @@ nonisolated enum CoordinateConverter {
         return displays.first { $0.axFrame.contains(center) } ?? displays.first
     }
 
+    /// Default vertical air gap between the floating pill shelf and the grouped window's top edge.
+    static let defaultShelfVerticalGap: CGFloat = 5
+    /// Default horizontal inset on each side so the floating pill aligns with rounded window corners.
+    static let defaultShelfHorizontalInset: CGFloat = 6
+
     /// Computes where the floating tab shelf should sit above `windowAXFrame`, clamping below
     /// the display's top visible edge (menu bar) and suggesting a nudged window frame if needed.
     static func tabBarPlacement(
         forWindowAXFrame windowAXFrame: CGRect,
         tabBarHeight: CGFloat,
         displays: [DisplayMetrics],
+        verticalGap: CGFloat = defaultShelfVerticalGap,
+        horizontalInset: CGFloat = defaultShelfHorizontalInset,
         minimumWindowHeight: CGFloat = 120
     ) -> TabBarPlacement? {
         guard let display = bestDisplay(forAXRect: windowAXFrame, in: displays),
@@ -132,16 +139,22 @@ nonisolated enum CoordinateConverter {
             return nil
         }
 
+        let resolvedGap = max(0, verticalGap)
+        let resolvedInset = min(max(0, horizontalInset), max(0, (windowAXFrame.width - 180) * 0.5))
+        let panelX = windowAXFrame.origin.x + resolvedInset
+        let panelWidth = windowAXFrame.width - resolvedInset * 2
+
         let visibleTopY = display.axVisibleFrame.minY
-        let idealPanelTopY = windowAXFrame.minY - tabBarHeight
+        let idealPanelTopY = windowAXFrame.minY - tabBarHeight - resolvedGap
 
         let adjustedWindowAXFrame: CGRect?
         let panelAXFrame: CGRect
 
         if idealPanelTopY < visibleTopY {
             // The window sits flush against (or too close to) the menu bar.
-            // Place the tab bar immediately below the menu bar and nudge/shrink the window beneath it.
-            let requiredWindowTopY = visibleTopY + tabBarHeight
+            // Place the floating shelf below the menu bar and nudge/shrink the window beneath it
+            // while preserving the floating separation gap.
+            let requiredWindowTopY = visibleTopY + tabBarHeight + resolvedGap
             let deltaY = requiredWindowTopY - windowAXFrame.minY
             let visibleBottomY = display.axVisibleFrame.maxY
             let availableHeight = max(minimumWindowHeight, visibleBottomY - requiredWindowTopY)
@@ -165,17 +178,17 @@ nonisolated enum CoordinateConverter {
             )
             adjustedWindowAXFrame = nudgedWindow
             panelAXFrame = CGRect(
-                x: nudgedWindow.origin.x,
+                x: panelX,
                 y: visibleTopY,
-                width: nudgedWindow.width,
+                width: panelWidth,
                 height: tabBarHeight
             )
         } else {
             adjustedWindowAXFrame = nil
             panelAXFrame = CGRect(
-                x: windowAXFrame.origin.x,
+                x: panelX,
                 y: idealPanelTopY,
-                width: windowAXFrame.width,
+                width: panelWidth,
                 height: tabBarHeight
             )
         }

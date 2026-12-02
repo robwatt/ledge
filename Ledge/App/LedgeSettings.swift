@@ -44,6 +44,7 @@ final class LedgeSettings {
         static let dragToGroupMode = "ledge.dragToGroupMode"
         static let hoverDwellDuration = "ledge.hoverDwellDuration"
         static let tabBarHeight = "ledge.tabBarHeight"
+        static let shelfBackgroundOpacity = "ledge.shelfBackgroundOpacity"
         static let isPaused = "ledge.isPaused"
         static let globalShortcutsEnabled = "ledge.globalShortcutsEnabled"
         static let syncMinimizeForGroup = "ledge.syncMinimizeForGroup"
@@ -71,6 +72,18 @@ final class LedgeSettings {
     var tabBarHeight: Double {
         didSet {
             defaults.set(tabBarHeight, forKey: Keys.tabBarHeight)
+        }
+    }
+
+    /// Background opacity (`0.0...1.0`) for the floating pill container behind grouped tabs.
+    var shelfBackgroundOpacity: Double {
+        didSet {
+            let clamped = min(max(shelfBackgroundOpacity, 0.0), 1.0)
+            if clamped != shelfBackgroundOpacity {
+                shelfBackgroundOpacity = clamped
+                return
+            }
+            defaults.set(shelfBackgroundOpacity, forKey: Keys.shelfBackgroundOpacity)
         }
     }
 
@@ -128,7 +141,13 @@ final class LedgeSettings {
         if defaults.object(forKey: Keys.tabBarHeight) != nil {
             self.tabBarHeight = defaults.double(forKey: Keys.tabBarHeight)
         } else {
-            self.tabBarHeight = 30.0
+            self.tabBarHeight = 32.0
+        }
+
+        if defaults.object(forKey: Keys.shelfBackgroundOpacity) != nil {
+            self.shelfBackgroundOpacity = min(max(defaults.double(forKey: Keys.shelfBackgroundOpacity), 0.0), 1.0)
+        } else {
+            self.shelfBackgroundOpacity = 0.85
         }
 
         self.isPaused = defaults.bool(forKey: Keys.isPaused)
@@ -200,7 +219,8 @@ final class LedgeSettings {
     func resetToDefaults() {
         dragToGroupMode = .automaticAndOption
         hoverDwellDuration = 0.35
-        tabBarHeight = 30.0
+        tabBarHeight = 32.0
+        shelfBackgroundOpacity = 0.85
         isPaused = false
         globalShortcutsEnabled = true
         syncMinimizeForGroup = true

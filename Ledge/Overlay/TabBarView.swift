@@ -17,12 +17,14 @@ struct TabBarActions {
     let ungroupedWindows: @MainActor () -> [WindowSnapshot]
 }
 
-/// Liquid Glass floating tab shelf perched directly above a grouped window's top edge.
+/// Floating Liquid Glass pill shelf perched cleanly above a grouped window's top edge,
+/// styled as a unified draggable outer pill with nested tab and control chips inside.
 struct TabBarView: View {
     private static let detachVerticalThreshold: CGFloat = 34
     private static let tabStripCoordinateSpace = "ledgeTabStrip"
 
     let group: TabGroup
+    let settings: LedgeSettings
     let actions: TabBarActions
 
     @Namespace private var glassNamespace
@@ -31,33 +33,113 @@ struct TabBarView: View {
     @State private var dragTranslation: CGSize = .zero
     @State private var tabFrames: [CGWindowID: CGRect] = [:]
     @State private var shelfDragStartMouseAX: CGPoint?
+    @State private var isHoveringDragArea = false
+    @State private var isDraggingShelf = false
+
+    /// Whether the outer unified Liquid Glass pill is active (`shelfBackgroundOpacity >= 2%`).
+    /// At `0%`, the outer pill dissolves and each tab/control renders as a standalone glass chip.
+    private var showsOuterPill: Bool {
+        settings.shelfBackgroundOpacity >= 0.02
+    }
+
+    /// Maps the 0%–100% shelf opacity setting smoothly from airy clear glass through regular
+    /// Liquid Glass up to a rich frosted surface, applied directly to the shelf container so all
+    /// nested chips render crisply above the glass material.
+    private var outerPillGlass: Glass {
+        let opacity = settings.shelfBackgroundOpacity
+        if opacity < 0.35 {
+            // 2%–35%: crystal-clear Liquid Glass with a very light adaptive tint.
+            let progress = max(0, (opacity - 0.02) / 0.33)
+            return .clear.tint(Color(nsColor: .windowBackgroundColor).opacity(0.08 + 0.18 * progress))
+        } else {
+            // 35%–100%: standard Liquid Glass smoothly building tint opacity up to solid frosted glass.
+            let progress = min(1, (opacity - 0.35) / 0.65)
+            let tintAlpha = 0.04 + 0.66 * progress
+            return .regular.tint(Color(nsColor: .windowBackgroundColor).opacity(tintAlpha))
+        }
+    }
 
     var body: some View {
         GlassEffectContainer(spacing: 6) {
-            HStack(spacing: 6) {
-                ViewThatFits(in: .horizontal) {
-                    tabStripContent
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        tabStripContent
-                    }
+            Group {
+                if showsOuterPill {
+                    shelfRow
+                        .glassEffect(outerPillGlass, in: .capsule)
+                } else {
+                    shelfRow
                 }
-                .coordinateSpace(name: Self.tabStripCoordinateSpace)
-
-                // Empty shelf area acts as a native-feeling window drag handle (like Groupy / Chrome).
-                Color.clear
-                    .frame(minWidth: 12, maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .gesture(shelfMoveGesture)
-
-                trailingControls
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .padding(1)
         }
         .animation(.snappy(duration: 0.2), value: group.tabs)
         .animation(.snappy(duration: 0.18), value: group.activeWindowID)
+        .animation(.easeOut(duration: 0.12), value: isHoveringDragArea)
+        .onChange(of: group.tabs.map(\.windowID)) { _, currentIDs in
+            if let dragged = draggedWindowID, !currentIDs.contains(dragged) {
+                draggedWindowID = nil
+                dragTranslation = .zero
+            }
+            if let hovered = hoveredWindowID, !currentIDs.contains(hovered) {
+                hoveredWindowID = nil
+            }
+        }
+        .onDisappear {
+            if isDraggingShelf || shelfDragStartMouseAX != nil {
+                shelfDragStartMouseAX = nil
+                isDraggingShelf = false
+                actions.onEndGroupDrag()
+            }
+            if isHoveringDragArea {
+                isHoveringDragArea = false
+            }
+            NSCursor.arrow.set()
+        }
+    }
+
+    private var shelfRow: some View {
+        HStack(spacing: 5) {
+            ViewThatFits(in: .horizontal) {
+                tabStripContent
+                    .fixedSize(horizontal: true, vertical: false)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    tabStripContent
+                }
+            }
+            .coordinateSpace(name: Self.tabStripCoordinateSpace)
+
+            // Open shelf space acts as a native-feeling draggable bar for moving the whole group.
+            shelfDragRegion
+
+            trailingControls
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var shelfDragRegion: some View {
+        Capsule(style: .continuous)
+            .fill(
+                isDraggingShelf
+                    ? Color.primary.opacity(0.08)
+                    : (isHoveringDragArea ? Color.primary.opacity(0.045) : Color.clear)
+            )
+            .frame(minWidth: 16, maxWidth: .infinity, maxHeight: .infinity)
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+            .gesture(shelfMoveGesture)
+            .onHover { hovering in
+                isHoveringDragArea = hovering
+                if hovering {
+                    if !isDraggingShelf {
+                        NSCursor.openHand.set()
+                    }
+                } else if !isDraggingShelf {
+                    NSCursor.arrow.set()
+                }
+            }
+            .help("Drag to move grouped windows")
     }
 
     private var tabStripContent: some View {
@@ -71,6 +153,7 @@ struct TabBarView: View {
                     isActive: tab.windowID == group.activeWindowID,
                     isHovered: hoveredWindowID == tab.windowID,
                     isDetaching: isDetaching,
+                    usesStandaloneGlass: !showsOuterPill,
                     namespace: glassNamespace,
                     onSelect: { actions.onSelectTab(tab.windowID) },
                     onDetach: { actions.onDetachTab(tab.windowID) },
@@ -97,7 +180,6 @@ struct TabBarView: View {
                 }
             }
         }
-        .padding(.vertical, 2)
     }
 
     // MARK: - Drag-to-Reorder & Drag-Out-to-Detach
@@ -164,26 +246,37 @@ struct TabBarView: View {
                     actions.onUpdateGroupDrag(delta)
                 } else {
                     shelfDragStartMouseAX = currentAX
+                    isDraggingShelf = true
+                    NSCursor.closedHand.set()
                     actions.onBeginGroupDrag()
                 }
             }
             .onEnded { _ in
                 guard shelfDragStartMouseAX != nil else { return }
                 shelfDragStartMouseAX = nil
+                isDraggingShelf = false
+                if isHoveringDragArea {
+                    NSCursor.openHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
                 actions.onEndGroupDrag()
             }
     }
 
     private var trailingControls: some View {
         HStack(spacing: 4) {
-            Image(systemName: "line.3.horizontal")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(.secondary)
-                .frame(width: 22, height: 22)
+            controlChipIcon("line.3.horizontal", size: 10, color: .primary.opacity(0.75))
                 .contentShape(Circle())
-                .glassEffect(.regular.interactive(), in: .circle)
                 .gesture(shelfMoveGesture)
-                .help("Drag to move grouped window")
+                .onHover { hovering in
+                    if hovering && !isDraggingShelf {
+                        NSCursor.openHand.set()
+                    } else if !hovering && !isDraggingShelf && !isHoveringDragArea {
+                        NSCursor.arrow.set()
+                    }
+                }
+                .help("Drag to move grouped windows")
 
             Menu {
                 let candidates = actions.ungroupedWindows()
@@ -199,13 +292,10 @@ struct TabBarView: View {
                     }
                 }
             } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 22, height: 22)
+                controlChipIcon("plus", size: 11, color: .primary.opacity(0.88))
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .glassEffect(.regular.interactive(), in: .circle)
             .help("Add an open window to this group")
 
             Menu {
@@ -217,14 +307,34 @@ struct TabBarView: View {
                     actions.onUngroupAll()
                 }
             } label: {
-                Image(systemName: "ellipsis")
-                    .font(.system(size: 11, weight: .semibold))
-                    .frame(width: 22, height: 22)
+                controlChipIcon("ellipsis", size: 11, color: .primary.opacity(0.88))
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
-            .glassEffect(.regular.interactive(), in: .circle)
             .help("Group options")
+        }
+    }
+
+    @ViewBuilder
+    private func controlChipIcon(_ systemName: String, size: CGFloat, color: Color) -> some View {
+        let icon = Image(systemName: systemName)
+            .font(.system(size: size, weight: .semibold))
+            .foregroundStyle(color)
+            .frame(width: 22, height: 22)
+
+        if showsOuterPill {
+            icon
+                .background {
+                    Circle()
+                        .fill(Color.primary.opacity(0.08))
+                        .overlay {
+                            Circle()
+                                .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.5)
+                        }
+                }
+        } else {
+            icon
+                .glassEffect(.regular.interactive(), in: .circle)
         }
     }
 }
@@ -234,6 +344,7 @@ private struct TabChipView: View {
     let isActive: Bool
     let isHovered: Bool
     let isDetaching: Bool
+    let usesStandaloneGlass: Bool
     let namespace: Namespace.ID
     let onSelect: () -> Void
     let onDetach: () -> Void
@@ -241,6 +352,27 @@ private struct TabChipView: View {
     let onUngroupAll: () -> Void
 
     var body: some View {
+        Group {
+            if usesStandaloneGlass {
+                chipContent
+                    .glassEffect(standaloneGlassStyle, in: .capsule)
+                    .glassEffectID(tab.windowID, in: namespace)
+            } else {
+                chipContent
+                    .background(nestedChipBackground)
+            }
+        }
+        .contextMenu {
+            Button("Switch to Tab", action: onSelect)
+            Divider()
+            Button("Detach from Group", action: onDetach)
+            Button("Close Window", role: .destructive, action: onClose)
+            Divider()
+            Button("Ungroup All Windows", action: onUngroupAll)
+        }
+    }
+
+    private var chipContent: some View {
         HStack(spacing: 6) {
             Button(action: onSelect) {
                 HStack(spacing: 6) {
@@ -256,8 +388,14 @@ private struct TabChipView: View {
                     }
 
                     Text(isDetaching ? "Release to Detach" : tab.displayTitle)
-                        .font(.system(size: 12, weight: isActive || isDetaching ? .semibold : .regular))
-                        .foregroundStyle(isDetaching ? .orange : (isActive ? .primary : .secondary))
+                        .font(.system(size: 12, weight: isActive || isDetaching ? .semibold : .medium))
+                        .foregroundStyle(
+                            isDetaching
+                                ? Color.orange
+                                : (isActive
+                                    ? Color.primary
+                                    : Color.primary.opacity(isHovered ? 0.92 : 0.76))
+                        )
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
@@ -287,25 +425,53 @@ private struct TabChipView: View {
                 }
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 3.5)
         .frame(minWidth: 96, maxWidth: 220)
-        .glassEffect(
-            isDetaching
-                ? .regular.tint(.orange.opacity(0.28)).interactive()
-                : (isActive
-                    ? .regular.tint(.accentColor.opacity(0.26)).interactive()
-                    : .regular.interactive()),
-            in: .rect(cornerRadius: 8)
-        )
-        .glassEffectID(tab.windowID, in: namespace)
-        .contextMenu {
-            Button("Switch to Tab", action: onSelect)
-            Divider()
-            Button("Detach from Group", action: onDetach)
-            Button("Close Window", role: .destructive, action: onClose)
-            Divider()
-            Button("Ungroup All Windows", action: onUngroupAll)
+        .frame(maxHeight: .infinity)
+    }
+
+    private var standaloneGlassStyle: Glass {
+        if isDetaching {
+            return .regular.tint(.orange.opacity(0.28)).interactive()
+        } else if isActive {
+            return .regular.tint(.accentColor.opacity(0.26)).interactive()
+        } else {
+            return .regular.interactive()
+        }
+    }
+
+    private var nestedChipBackground: some View {
+        ZStack {
+            if isDetaching {
+                Capsule(style: .continuous)
+                    .fill(Color.orange.opacity(0.24))
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.orange.opacity(0.55), lineWidth: 0.75)
+            } else if isActive {
+                Capsule(style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.84))
+                Capsule(style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                Capsule(style: .continuous)
+                    .strokeBorder(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.55),
+                                Color.primary.opacity(0.14),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 0.75
+                    )
+                    .shadow(color: Color.black.opacity(0.12), radius: 1.5, y: 0.5)
+            } else {
+                Capsule(style: .continuous)
+                    .fill(Color.primary.opacity(isHovered ? 0.13 : 0.06))
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.primary.opacity(isHovered ? 0.18 : 0.10), lineWidth: 0.5)
+            }
         }
     }
 

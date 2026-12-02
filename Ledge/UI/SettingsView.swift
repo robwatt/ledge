@@ -90,7 +90,21 @@ private struct GeneralSettingsTab: View {
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
                     }
-                    Slider(value: $settings.tabBarHeight, in: 26...40, step: 1)
+                    Slider(value: $settings.tabBarHeight, in: 28...42, step: 1)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("Shelf Background Opacity")
+                        Spacer()
+                        Text("\(Int((settings.shelfBackgroundOpacity * 100).rounded()))%")
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $settings.shelfBackgroundOpacity, in: 0.0...1.0, step: 0.05)
+                    Text("Controls the translucency of the floating shelf pill. Drag the empty space on the shelf to move the whole group.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Toggle(

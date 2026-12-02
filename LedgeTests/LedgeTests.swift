@@ -48,7 +48,7 @@ struct CoordinateConverterTests {
         #expect(roundTripped == axWindowOnUpperDisplay)
     }
 
-    @Test("Tab bar sits directly above window when space below menu bar is available")
+    @Test("Tab bar floats above window with vertical air gap and horizontal inset when space below menu bar is available")
     func tabBarPlacementWithClearance() {
         let windowAXFrame = CGRect(x: 200, y: 180, width: 900, height: 600)
         let placement = CoordinateConverter.tabBarPlacement(
@@ -59,12 +59,13 @@ struct CoordinateConverterTests {
 
         #expect(placement != nil)
         #expect(placement?.adjustedWindowAXFrame == nil)
-        #expect(placement?.panelAXFrame == CGRect(x: 200, y: 150, width: 900, height: 30))
-        // AppKit y = 982 - 150 - 30 = 802
-        #expect(placement?.panelAppKitFrame == CGRect(x: 200, y: 802, width: 900, height: 30))
+        // Inset by 6pt on each side (x: 206, width: 888) and separated by 5pt vertical air gap (y: 180 - 30 - 5 = 145).
+        #expect(placement?.panelAXFrame == CGRect(x: 206, y: 145, width: 888, height: 30))
+        // AppKit y = 982 - 145 - 30 = 807
+        #expect(placement?.panelAppKitFrame == CGRect(x: 206, y: 807, width: 888, height: 30))
     }
 
-    @Test("Tab bar clamps below menu bar and nudges flush window downward")
+    @Test("Tab bar clamps below menu bar and nudges flush window downward preserving air gap")
     func tabBarPlacementClampsAtMenuBar() {
         // Window is flush against the bottom of the 37pt menu bar.
         let flushWindowAXFrame = CGRect(x: 100, y: 37, width: 800, height: 500)
@@ -75,8 +76,9 @@ struct CoordinateConverterTests {
         )
 
         #expect(placement != nil)
-        #expect(placement?.panelAXFrame == CGRect(x: 100, y: 37, width: 800, height: 30))
-        #expect(placement?.adjustedWindowAXFrame == CGRect(x: 100, y: 67, width: 800, height: 500))
+        #expect(placement?.panelAXFrame == CGRect(x: 106, y: 37, width: 788, height: 30))
+        // Required window top = 37 + 30 (tabBarHeight) + 5 (verticalGap) = 72
+        #expect(placement?.adjustedWindowAXFrame == CGRect(x: 100, y: 72, width: 800, height: 500))
     }
 
     @Test("Tab bar shrinks full-height window when nudging would overflow display bottom")
@@ -90,8 +92,23 @@ struct CoordinateConverterTests {
         )
 
         #expect(placement != nil)
-        #expect(placement?.panelAXFrame == CGRect(x: 0, y: 37, width: 1512, height: 30))
-        #expect(placement?.adjustedWindowAXFrame == CGRect(x: 0, y: 67, width: 1512, height: 915))
+        #expect(placement?.panelAXFrame == CGRect(x: 6, y: 37, width: 1500, height: 30))
+        // Adjusted top = 72, remaining visible height = 982 - 72 = 910
+        #expect(placement?.adjustedWindowAXFrame == CGRect(x: 0, y: 72, width: 1512, height: 910))
+    }
+
+    @Test("Narrow windows clamp horizontal inset so floating shelf preserves minimum usable width")
+    func tabBarPlacementClampsInsetForNarrowWindow() {
+        let narrowWindow = CGRect(x: 100, y: 200, width: 184, height: 400)
+        let placement = CoordinateConverter.tabBarPlacement(
+            forWindowAXFrame: narrowWindow,
+            tabBarHeight: 32,
+            displays: [primaryDisplay]
+        )
+
+        #expect(placement != nil)
+        // Only 2pt per side can be inset before hitting the 180pt minimum width floor.
+        #expect(placement?.panelAXFrame == CGRect(x: 102, y: 163, width: 180, height: 32))
     }
 
     @Test("Selects display with largest intersection area for multi-monitor windows")
@@ -126,7 +143,8 @@ struct LedgeSettingsTests {
 
         #expect(settings.dragToGroupMode == .automaticAndOption)
         #expect(settings.hoverDwellDuration == 0.35)
-        #expect(settings.tabBarHeight == 30.0)
+        #expect(settings.tabBarHeight == 32.0)
+        #expect(settings.shelfBackgroundOpacity == 0.85)
         #expect(settings.isPaused == false)
     }
 
@@ -140,18 +158,27 @@ struct LedgeSettingsTests {
         settings.dragToGroupMode = .optionOnly
         settings.hoverDwellDuration = 0.6
         settings.tabBarHeight = 36
+        settings.shelfBackgroundOpacity = 0.45
         settings.isPaused = true
 
         let reloaded = LedgeSettings(defaults: defaults)
         #expect(reloaded.dragToGroupMode == .optionOnly)
         #expect(reloaded.hoverDwellDuration == 0.6)
         #expect(reloaded.tabBarHeight == 36)
+        #expect(reloaded.shelfBackgroundOpacity == 0.45)
         #expect(reloaded.isPaused == true)
+
+        // Clamps out-of-range opacity values safely.
+        reloaded.shelfBackgroundOpacity = 1.8
+        #expect(reloaded.shelfBackgroundOpacity == 1.0)
+        reloaded.shelfBackgroundOpacity = -0.3
+        #expect(reloaded.shelfBackgroundOpacity == 0.0)
 
         reloaded.resetToDefaults()
         #expect(reloaded.dragToGroupMode == .automaticAndOption)
         #expect(reloaded.hoverDwellDuration == 0.35)
-        #expect(reloaded.tabBarHeight == 30.0)
+        #expect(reloaded.tabBarHeight == 32.0)
+        #expect(reloaded.shelfBackgroundOpacity == 0.85)
         #expect(reloaded.isPaused == false)
     }
 }
@@ -248,7 +275,13 @@ private final class SpyTabBarPresenter: TabBarPresenting {
         let shouldShow: Bool
     }
 
+    struct FastFrameUpdate {
+        let groupID: UUID
+        let appKitFrame: CGRect
+    }
+
     var syncRecords: [SyncRecord] = []
+    var fastFrameUpdates: [FastFrameUpdate] = []
     var removedGroupIDs: [UUID] = []
     var didRemoveAllPanels = false
 
@@ -268,12 +301,41 @@ private final class SpyTabBarPresenter: TabBarPresenting {
         )
     }
 
+    func updatePanelFrame(for groupID: UUID, appKitFrame: CGRect) {
+        fastFrameUpdates.append(FastFrameUpdate(groupID: groupID, appKitFrame: appKitFrame))
+    }
+
     func removePanel(for groupID: UUID) {
         removedGroupIDs.append(groupID)
     }
 
     func removeAllPanels() {
         didRemoveAllPanels = true
+    }
+}
+
+@MainActor
+private final class SpyAppVisibilityController: AppVisibilityControlling {
+    var hiddenPIDs: Set<pid_t> = []
+    var hideCalls: [pid_t] = []
+    var unhideCalls: [pid_t] = []
+
+    @discardableResult
+    func hideApplication(pid: pid_t) -> Bool {
+        hideCalls.append(pid)
+        hiddenPIDs.insert(pid)
+        return true
+    }
+
+    @discardableResult
+    func unhideApplication(pid: pid_t) -> Bool {
+        unhideCalls.append(pid)
+        hiddenPIDs.remove(pid)
+        return true
+    }
+
+    func isApplicationRunning(pid: pid_t) -> Bool {
+        true
     }
 }
 
@@ -341,10 +403,10 @@ struct GroupCoordinatorTests {
         let group = try #require(fixture.coordinator.createGroup(from: [101, 102]))
         #expect(group.tabs.map(\.windowID) == [101, 102])
         #expect(group.activeWindowID == 101)
-        // Clamped downward by 30pt tabBarHeight so the shelf fits cleanly under the menu bar.
-        #expect(group.canonicalAXFrame == CGRect(x: 100, y: 67, width: 900, height: 600))
+        // Clamped downward by 32pt tabBarHeight + 5pt air gap so the floating shelf fits cleanly under the menu bar.
+        #expect(group.canonicalAXFrame == CGRect(x: 100, y: 74, width: 900, height: 600))
         #expect(fixture.presenter.syncRecords.last?.shouldShow == true)
-        #expect(fixture.presenter.syncRecords.last?.placement?.panelAXFrame == CGRect(x: 100, y: 37, width: 900, height: 30))
+        #expect(fixture.presenter.syncRecords.last?.placement?.panelAXFrame == CGRect(x: 106, y: 37, width: 888, height: 32))
     }
 
     @Test("Switching tabs, hiding off-screen Spaces, and dissolving on close work cleanly")
@@ -565,7 +627,8 @@ struct GroupCoordinatorTests {
         #expect(candidatesFor503.count == 1)
         #expect(candidatesFor503[0].targetWindowID == 501)
         #expect(candidatesFor503[0].targetGroupID == group.id)
-        #expect(candidatesFor503[0].tabBarAXFrame == CGRect(x: 100, y: 120, width: 800, height: 30))
+        // Window top = 150; floating shelf height = 32, air gap = 5, inset = 6 -> (106, 113, 788, 32).
+        #expect(candidatesFor503[0].tabBarAXFrame == CGRect(x: 106, y: 113, width: 788, height: 32))
 
         // When dragging 501 (in group), 502 is excluded because it's in the same group; only 503 remains.
         let candidatesFor501 = fixture.coordinator.dragDropCandidates(excluding: 501)
@@ -604,25 +667,25 @@ struct GroupCoordinatorTests {
         let group = try #require(fixture.coordinator.createGroup(from: [511, 512]))
         #expect(group.canonicalAXFrame == CGRect(x: 120, y: 180, width: 900, height: 600))
 
-        // User drags Chrome up flush against the menu bar (display visibleTopY = 37, tabBarHeight = 30 -> min top = 67).
+        // User drags Chrome up flush against the menu bar (display visibleTopY = 37, tabBarHeight = 32, airGap = 5 -> min top = 74).
         fixture.coordinator.handleLiveDragFrameUpdate(
             windowID: 511,
             axFrame: CGRect(x: 120, y: 40, width: 900, height: 600)
         )
-        // On mouse-up, flushDeferredSync clamps the window down to y = 67 so the tab shelf sits cleanly above it.
+        // On mouse-up, flushDeferredSync clamps the window down to y = 74 so the tab shelf floats cleanly above it.
         fixture.coordinator.flushDeferredSync(for: group.id)
-        #expect(group.canonicalAXFrame.origin.y == 67)
-        #expect(fixture.presenter.syncRecords.last?.placement?.panelAXFrame == CGRect(x: 120, y: 37, width: 900, height: 30))
+        #expect(group.canonicalAXFrame.origin.y == 74)
+        #expect(fixture.presenter.syncRecords.last?.placement?.panelAXFrame == CGRect(x: 126, y: 37, width: 888, height: 32))
 
         // Direct drag from the floating tab shelf moves the group downward smoothly...
         fixture.coordinator.beginShelfDrag(for: group.id)
         #expect(fixture.coordinator.isShelfDragActive)
         fixture.coordinator.updateShelfDrag(for: group.id, deltaAX: CGSize(width: 80, height: 100))
-        #expect(group.canonicalAXFrame == CGRect(x: 200, y: 167, width: 900, height: 600))
+        #expect(group.canonicalAXFrame == CGRect(x: 200, y: 174, width: 900, height: 600))
 
-        // ...and attempting to drag upward into the menu bar clamps at y = 67 so the shelf never overlaps the window.
+        // ...and attempting to drag upward into the menu bar clamps at y = 74 so the shelf never overlaps the window.
         fixture.coordinator.updateShelfDrag(for: group.id, deltaAX: CGSize(width: 80, height: -200))
-        #expect(group.canonicalAXFrame.origin.y == 67)
+        #expect(group.canonicalAXFrame.origin.y == 74)
         #expect(group.canonicalAXFrame.origin.x == 200)
 
         fixture.coordinator.endShelfDrag(for: group.id)
@@ -712,7 +775,8 @@ struct DragToGroupEngineTests {
         )
         if case let .armed(match) = afterDwell {
             #expect(match.targetWindowID == 77)
-            #expect(match.previewPlacement.panelAXFrame == CGRect(x: 200, y: 130, width: 900, height: 30))
+            // Floating preview shelf is inset 6pt on each side and separated by 5pt vertical air gap.
+            #expect(match.previewPlacement.panelAXFrame == CGRect(x: 206, y: 125, width: 888, height: 30))
         } else {
             Issue.record("Expected armed match after dwell, got \(afterDwell)")
         }
@@ -1092,6 +1156,348 @@ struct Phase5FeaturesTests {
         )
         appCoordinator.pruneClosedGroupedWindows()
         #expect(groupCoordinator.group(id: group.id) == nil)
+    }
+
+    @Test("Fast drag tracking updates panel frame without full sync rebuilds and hides inactive cross-app tabs")
+    func fastDragTrackingAndHybridAppHiding() throws {
+        let suiteName = "com.raw.Ledge.dragHide.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = LedgeSettings(defaults: defaults)
+        let catalog = WindowCatalog()
+        let presenter = SpyTabBarPresenter()
+        let visibility = SpyAppVisibilityController()
+        let display = DisplayMetrics(
+            axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            axVisibleFrame: CGRect(x: 0, y: 37, width: 1512, height: 945),
+            primaryScreenHeight: 982
+        )
+        let coordinator = GroupCoordinator(
+            windowCatalog: catalog,
+            settings: settings,
+            presenter: presenter,
+            visibilityController: visibility,
+            displayMetricsProvider: { [display] }
+        )
+
+        let chrome = WindowSnapshot(
+            windowID: 901,
+            pid: 3001,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Chrome",
+            title: "Docs",
+            axFrame: CGRect(x: 100, y: 150, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let appStore = WindowSnapshot(
+            windowID: 902,
+            pid: 3002,
+            bundleIdentifier: "com.apple.AppStore",
+            appName: "App Store",
+            title: "App Store",
+            axFrame: CGRect(x: 140, y: 180, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        let finderGrouped = WindowSnapshot(
+            windowID: 903,
+            pid: 3003,
+            bundleIdentifier: "com.apple.finder",
+            appName: "Finder",
+            title: "Downloads",
+            axFrame: CGRect(x: 180, y: 200, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 2
+        )
+        let finderUngrouped = WindowSnapshot(
+            windowID: 904,
+            pid: 3003,
+            bundleIdentifier: "com.apple.finder",
+            appName: "Finder",
+            title: "Desktop",
+            axFrame: CGRect(x: 500, y: 200, width: 700, height: 500),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 3
+        )
+        catalog.seedForTesting(
+            windows: [chrome, appStore, finderGrouped, finderUngrouped],
+            onScreenWindowIDs: [901, 902, 903, 904]
+        )
+
+        // Grouping Chrome (active) + App Store (no other windows) + Finder (has ungrouped window 904):
+        // App Store (3002) is hidden; Chrome (active, 3001) and Finder (has ungrouped 904, 3003) remain visible.
+        let group = try #require(coordinator.createGroup(from: [901, 902, 903]))
+        #expect(visibility.hiddenPIDs == [3002])
+        #expect(coordinator.hiddenByLedgePIDs == [3002])
+
+        // Fast drag frame update uses `updatePanelFrame` without triggering a full `syncPanel`.
+        let syncCountBeforeDrag = presenter.syncRecords.count
+        coordinator.handleFastDragFrameUpdate(
+            windowID: 901,
+            axFrame: CGRect(x: 320, y: 240, width: 900, height: 600),
+            displays: [display]
+        )
+        #expect(presenter.syncRecords.count == syncCountBeforeDrag)
+        #expect(presenter.fastFrameUpdates.count == 1)
+        #expect(presenter.fastFrameUpdates.last?.groupID == group.id)
+        // Window AX top = 240, height = 32, air gap = 5, inset = 6 -> AX (326, 203, 888, 32)
+        // AppKit y = 982 - 203 - 32 = 747
+        #expect(presenter.fastFrameUpdates.last?.appKitFrame == CGRect(x: 326, y: 747, width: 888, height: 32))
+
+        // Predicted drag update repositions only the panel without altering canonicalAXFrame.
+        let canonicalBeforePrediction = group.canonicalAXFrame
+        coordinator.updatePanelForPredictedDragFrame(
+            windowID: 901,
+            axFrame: CGRect(x: 340, y: 240, width: 900, height: 600),
+            displays: [display]
+        )
+        #expect(group.canonicalAXFrame == canonicalBeforePrediction)
+        #expect(presenter.fastFrameUpdates.last?.appKitFrame == CGRect(x: 346, y: 747, width: 888, height: 32))
+
+        // External unhide/activate (e.g. Cmd+Tab or Dock click on hidden App Store 3002) switches to tab 902
+        // and hides Chrome (3001) instead.
+        let handled = coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 3002)
+        #expect(handled == true)
+        #expect(group.activeWindowID == 902)
+        #expect(visibility.hiddenPIDs == [3001])
+
+        // Pausing (hideAllPanels) unhides all hidden apps so nothing is stranded invisible.
+        coordinator.hideAllPanels()
+        #expect(visibility.hiddenPIDs.isEmpty)
+        #expect(coordinator.hiddenByLedgePIDs.isEmpty)
+    }
+
+    @Test("Never hides an app that owns another ungrouped window on any Space and unhides when a new ungrouped window opens")
+    func multiWindowAppNeverHidesOtherWindows() throws {
+        let suiteName = "com.raw.Ledge.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = LedgeSettings(defaults: defaults)
+        let catalog = WindowCatalog()
+        let presenter = SpyTabBarPresenter()
+        let visibility = SpyAppVisibilityController()
+        let display = DisplayMetrics(
+            axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            axVisibleFrame: CGRect(x: 0, y: 37, width: 1512, height: 945),
+            primaryScreenHeight: 982
+        )
+
+        let coordinator = GroupCoordinator(
+            windowCatalog: catalog,
+            settings: settings,
+            presenter: presenter,
+            visibilityController: visibility,
+            displayMetricsProvider: { [display] }
+        )
+
+        // Chrome (pid 4001) has window 1001 on the current Space and window 1002 on another Space
+        // (so `catalog.windows` only contains 1001, while live WindowServer reports {1001, 1002}).
+        let finder = WindowSnapshot(
+            windowID: 1000,
+            pid: 4000,
+            bundleIdentifier: "com.apple.finder",
+            appName: "Finder",
+            title: "Desktop",
+            axFrame: CGRect(x: 200, y: 180, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let chromeGrouped = WindowSnapshot(
+            windowID: 1001,
+            pid: 4001,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            title: "Docs",
+            axFrame: CGRect(x: 220, y: 200, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        let notesSingle = WindowSnapshot(
+            windowID: 1003,
+            pid: 4002,
+            bundleIdentifier: "com.apple.Notes",
+            appName: "Notes",
+            title: "Scratchpad",
+            axFrame: CGRect(x: 240, y: 220, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 2
+        )
+
+        catalog.seedForTesting(
+            windows: [finder, chromeGrouped, notesSingle],
+            onScreenWindowIDs: [1000, 1001, 1003],
+            liveWindowIDsByPID: [
+                4000: [1000],
+                4001: [1001, 1002], // Second Chrome window lives on another Space / ungrouped
+                4002: [1003],
+            ]
+        )
+
+        // Finder is active; Notes (single window) can be safely hidden, while Chrome MUST NOT be hidden.
+        let group = try #require(coordinator.createGroup(from: [1000, 1001, 1003]))
+        #expect(visibility.hiddenPIDs == [4002])
+        #expect(!visibility.hiddenPIDs.contains(4001))
+        #expect(!coordinator.hiddenByLedgePIDs.contains(4001))
+
+        // If Notes (currently hidden because it had 1 window) opens a brand-new ungrouped window 1004,
+        // Ledge immediately unhides Notes and does NOT hijack the active Finder tab on activation.
+        catalog.seedForTesting(
+            windows: [finder, chromeGrouped, notesSingle],
+            onScreenWindowIDs: [1000, 1001, 1003, 1004],
+            liveWindowIDsByPID: [
+                4000: [1000],
+                4001: [1001, 1002],
+                4002: [1003, 1004],
+            ]
+        )
+        let hijacked = coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 4002)
+        #expect(hijacked == false)
+        #expect(group.activeWindowID == 1000)
+        #expect(visibility.hiddenPIDs.isEmpty)
+        #expect(coordinator.hiddenByLedgePIDs.isEmpty)
+
+        // Re-verify `handleWindowCreated` also immediately unhides if an app opens a second window.
+        catalog.seedForTesting(
+            windows: [finder, chromeGrouped, notesSingle],
+            onScreenWindowIDs: [1000, 1001, 1003],
+            liveWindowIDsByPID: [
+                4000: [1000],
+                4001: [1001, 1002],
+                4002: [1003],
+            ]
+        )
+        coordinator.switchTab(in: group.id, to: 1001)
+        coordinator.switchTab(in: group.id, to: 1000)
+        #expect(visibility.hiddenPIDs == [4002])
+
+        catalog.seedForTesting(
+            windows: [finder, chromeGrouped, notesSingle],
+            onScreenWindowIDs: [1000, 1001, 1003, 1005],
+            liveWindowIDsByPID: [
+                4000: [1000],
+                4001: [1001, 1002],
+                4002: [1003, 1005],
+            ]
+        )
+        coordinator.handleWindowCreated(pid: 4002)
+        #expect(visibility.hiddenPIDs.isEmpty)
+        #expect(coordinator.hiddenByLedgePIDs.isEmpty)
+    }
+
+    @Test("Detaching a tab clears stale shelf drag state and preserves remaining multi-tab group while unhiding")
+    func detachClearsShelfDragAndKeepsRemainingGroupVisible() throws {
+        let suiteName = "com.raw.Ledge.detachSafety.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = LedgeSettings(defaults: defaults)
+        let catalog = WindowCatalog()
+        let presenter = SpyTabBarPresenter()
+        let visibility = SpyAppVisibilityController()
+        let display = DisplayMetrics(
+            axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            axVisibleFrame: CGRect(x: 0, y: 37, width: 1512, height: 945),
+            primaryScreenHeight: 982
+        )
+
+        let coordinator = GroupCoordinator(
+            windowCatalog: catalog,
+            settings: settings,
+            presenter: presenter,
+            visibilityController: visibility,
+            displayMetricsProvider: { [display] }
+        )
+
+        let w1 = WindowSnapshot(
+            windowID: 1101,
+            pid: 5001,
+            bundleIdentifier: "com.apple.Safari",
+            appName: "Safari",
+            title: "Docs",
+            axFrame: CGRect(x: 200, y: 180, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let w2 = WindowSnapshot(
+            windowID: 1102,
+            pid: 5002,
+            bundleIdentifier: "com.apple.Notes",
+            appName: "Notes",
+            title: "Notes",
+            axFrame: CGRect(x: 220, y: 200, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        let w3 = WindowSnapshot(
+            windowID: 1103,
+            pid: 5003,
+            bundleIdentifier: "com.apple.Terminal",
+            appName: "Terminal",
+            title: "zsh",
+            axFrame: CGRect(x: 240, y: 220, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 2
+        )
+
+        // Seed only active w1 as currently on-screen while w2 & w3 are hidden inactive tabs.
+        catalog.seedForTesting(
+            windows: [w1, w2, w3],
+            onScreenWindowIDs: [1101],
+            liveWindowIDsByPID: [
+                5001: [1101],
+                5002: [1102],
+                5003: [1103],
+            ]
+        )
+
+        let group = try #require(coordinator.createGroup(from: [1101, 1102, 1103]))
+        #expect(visibility.hiddenPIDs == [5002, 5003])
+
+        // Detaching active w1 leaves [w2, w3]: w2 is unhidden, protected during async unhide,
+        // and the pill stays visible (`shouldShow == true`) even before WindowServer lists w2 on-screen.
+        coordinator.detachWindow(1101)
+        #expect(group.tabs.map(\.windowID) == [1102, 1103])
+        #expect(group.activeWindowID == 1102)
+        #expect(!visibility.hiddenPIDs.contains(5002))
+        #expect(coordinator.isPIDProtectedFromPruning(5002) == true)
+        #expect(presenter.syncRecords.last?.shouldShow == true)
+
+        // If a shelf drag is active when a group dissolves via detach, `isShelfDragActive` clears cleanly
+        // so Drag-to-Group is never permanently disabled.
+        coordinator.beginShelfDrag(for: group.id)
+        #expect(coordinator.isShelfDragActive == true)
+        coordinator.detachWindow(1102)
+        #expect(coordinator.groups.isEmpty)
+        #expect(coordinator.isShelfDragActive == false)
+        #expect(presenter.removedGroupIDs.contains(group.id))
+
+        // Closing a tab in a 2-window group removes the window from WindowCatalog and dissolves the pill immediately.
+        catalog.seedForTesting(
+            windows: [w1, w2],
+            onScreenWindowIDs: [1101, 1102],
+            liveWindowIDsByPID: [
+                5001: [1101],
+                5002: [1102],
+            ]
+        )
+        let twoTabGroup = try #require(coordinator.createGroup(from: [1101, 1102]))
+        coordinator.closeTab(1102)
+        #expect(coordinator.groups.isEmpty)
+        #expect(presenter.removedGroupIDs.contains(twoTabGroup.id))
+        #expect(!catalog.windows.contains(where: { $0.windowID == 1102 }))
     }
 }
 

@@ -13,6 +13,9 @@ protocol TabBarPresenting: AnyObject {
         shouldShow: Bool,
         actions: TabBarActions
     )
+    /// Fast-path geometry update used during active window drags — moves or resizes the panel
+    /// directly without rebuilding SwiftUI views, scanning WindowServer z-order, or re-ordering.
+    func updatePanelFrame(for groupID: UUID, appKitFrame: CGRect)
     func removePanel(for groupID: UUID)
     func removeAllPanels()
 }
@@ -26,7 +29,12 @@ final class TabBarPanelController: TabBarPresenting {
         let hostingView: NSHostingView<TabBarView>
     }
 
+    private let settings: LedgeSettings
     private var entriesByGroupID: [UUID: PanelEntry] = [:]
+
+    init(settings: LedgeSettings) {
+        self.settings = settings
+    }
 
     func syncPanel(
         for group: TabGroup,
@@ -40,11 +48,7 @@ final class TabBarPanelController: TabBarPresenting {
         }
 
         let entry = panelEntry(for: group, initialFrame: placement.panelAppKitFrame, actions: actions)
-        entry.hostingView.rootView = TabBarView(group: group, actions: actions)
-
-        if entry.panel.frame != placement.panelAppKitFrame {
-            entry.panel.setFrame(placement.panelAppKitFrame, display: true, animate: false)
-        }
+        applyFrame(placement.panelAppKitFrame, to: entry.panel)
 
         if shouldShow, group.activeWindowID != 0 {
             // Order directly above the active grouped window in normal window level so the
@@ -55,10 +59,26 @@ final class TabBarPanelController: TabBarPresenting {
         }
     }
 
+    func updatePanelFrame(for groupID: UUID, appKitFrame: CGRect) {
+        guard let entry = entriesByGroupID[groupID], entry.panel.isVisible else { return }
+        applyFrame(appKitFrame, to: entry.panel)
+    }
+
     func removePanel(for groupID: UUID) {
         guard let entry = entriesByGroupID.removeValue(forKey: groupID) else { return }
+        entry.panel.ignoresMouseEvents = true
+        entry.panel.alphaValue = 0
         entry.panel.orderOut(nil)
-        entry.panel.close()
+        NSCursor.arrow.set()
+
+        // Defer tearing down the NSHostingView and closing the NSPanel to the next runloop turn
+        // so removing a panel from inside its own SwiftUI button/menu click never interrupts
+        // AppKit's active mouse event dispatch or Liquid Glass compositor cleanup.
+        let panel = entry.panel
+        DispatchQueue.main.async {
+            panel.contentView = nil
+            panel.close()
+        }
     }
 
     func removeAllPanels() {
@@ -68,6 +88,24 @@ final class TabBarPanelController: TabBarPresenting {
     }
 
     // MARK: - Private Helpers
+
+    private func applyFrame(_ targetFrame: CGRect, to panel: NSPanel) {
+        let current = panel.frame
+        let sameOrigin = abs(current.origin.x - targetFrame.origin.x) < 0.25
+            && abs(current.origin.y - targetFrame.origin.y) < 0.25
+        let sameSize = abs(current.size.width - targetFrame.size.width) < 0.25
+            && abs(current.size.height - targetFrame.size.height) < 0.25
+
+        if sameOrigin && sameSize {
+            return
+        }
+
+        if sameSize {
+            panel.setFrameOrigin(targetFrame.origin)
+        } else {
+            panel.setFrame(targetFrame, display: false, animate: false)
+        }
+    }
 
     private func panelEntry(
         for group: TabGroup,
@@ -79,7 +117,9 @@ final class TabBarPanelController: TabBarPresenting {
         }
 
         let panel = TabBarPanel(contentRect: initialFrame)
-        let hostingView = NSHostingView(rootView: TabBarView(group: group, actions: actions))
+        let hostingView = NSHostingView(
+            rootView: TabBarView(group: group, settings: settings, actions: actions)
+        )
         hostingView.autoresizingMask = [.width, .height]
         panel.contentView = hostingView
 
