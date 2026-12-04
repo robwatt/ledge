@@ -1514,6 +1514,168 @@ struct Phase5FeaturesTests {
         #expect(presenter.removedGroupIDs.contains(twoTabGroup.id))
         #expect(!catalog.windows.contains(where: { $0.windowID == 1102 }))
     }
+
+    @Test("Dock click or external app activation selects the foregrounded grouped pill even when the app was not hidden")
+    func dockClickActivationSelectsInactiveGroupedTab() throws {
+        let suiteName = "com.raw.Ledge.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = LedgeSettings(defaults: defaults)
+        let catalog = WindowCatalog()
+        let presenter = SpyTabBarPresenter()
+        let visibility = SpyAppVisibilityController()
+        let display = DisplayMetrics(
+            axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            axVisibleFrame: CGRect(x: 0, y: 37, width: 1512, height: 945),
+            primaryScreenHeight: 982
+        )
+
+        let coordinator = GroupCoordinator(
+            windowCatalog: catalog,
+            settings: settings,
+            presenter: presenter,
+            visibilityController: visibility,
+            displayMetricsProvider: { [display] }
+        )
+
+        let terminal = WindowSnapshot(
+            windowID: 1201,
+            pid: 6001,
+            bundleIdentifier: "com.apple.Terminal",
+            appName: "Terminal",
+            title: "zsh",
+            axFrame: CGRect(x: 200, y: 180, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let chromeGrouped = WindowSnapshot(
+            windowID: 1202,
+            pid: 6002,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            title: "GitHub",
+            axFrame: CGRect(x: 220, y: 200, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        let chromeUngrouped = WindowSnapshot(
+            windowID: 1203,
+            pid: 6002,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            title: "Docs",
+            axFrame: CGRect(x: 40, y: 120, width: 600, height: 500),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 2
+        )
+
+        catalog.seedForTesting(
+            windows: [terminal, chromeGrouped, chromeUngrouped],
+            onScreenWindowIDs: [1201, 1202, 1203],
+            liveWindowIDsByPID: [
+                6001: [1201],
+                6002: [1202, 1203],
+            ]
+        )
+
+        // Terminal is active; Chrome is NOT hidden because it also owns ungrouped window 1203.
+        let group = try #require(coordinator.createGroup(from: [1201, 1202]))
+        #expect(group.activeWindowID == 1201)
+        #expect(!coordinator.hiddenByLedgePIDs.contains(6002))
+        #expect(coordinator.hasInactiveTab(for: 6002) == true)
+
+        // 1. Clicking Chrome's ungrouped window 1203 directly leaves 1202 behind Terminal 1201 -> do NOT switch pill.
+        catalog.seedForTesting(
+            windows: [terminal, chromeGrouped, chromeUngrouped],
+            onScreenWindowIDs: [1203, 1201, 1202],
+            liveWindowIDsByPID: [
+                6001: [1201],
+                6002: [1202, 1203],
+            ],
+            focusedWindowIDByPID: [6002: 1203]
+        )
+        #expect(coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 6002) == false)
+        #expect(group.activeWindowID == 1201)
+
+        // 2. Clicking Chrome's Dock icon brings Chrome's focused grouped window 1202 to the foreground -> select pill 1202.
+        catalog.seedForTesting(
+            windows: [terminal, chromeGrouped, chromeUngrouped],
+            onScreenWindowIDs: [1202, 1203, 1201],
+            liveWindowIDsByPID: [
+                6001: [1201],
+                6002: [1202, 1203],
+            ],
+            focusedWindowIDByPID: [6002: 1202]
+        )
+        #expect(coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 6002) == true)
+        #expect(group.activeWindowID == 1202)
+        #expect(visibility.hiddenPIDs == [6001])
+
+        // 3. Switch back to Terminal 1201, then simulate a Dock click on Chrome where ungrouped 1203 is focused
+        //    AND macOS `activateAllWindows` raises grouped 1202 in front of Terminal 1201 -> select pill 1202.
+        coordinator.switchTab(in: group.id, to: 1201)
+        #expect(group.activeWindowID == 1201)
+        catalog.seedForTesting(
+            windows: [terminal, chromeGrouped, chromeUngrouped],
+            onScreenWindowIDs: [1203, 1202, 1201],
+            liveWindowIDsByPID: [
+                6001: [1201],
+                6002: [1202, 1203],
+            ],
+            focusedWindowIDByPID: [6002: 1203]
+        )
+        #expect(coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 6002) == true)
+        #expect(group.activeWindowID == 1202)
+
+        // 4. Same-app group: activating the app when its already-active tab is focused/frontmost keeps it selected.
+        coordinator.ungroupAll(in: group.id)
+        let safari1 = WindowSnapshot(
+            windowID: 1301,
+            pid: 6003,
+            bundleIdentifier: "com.apple.Safari",
+            appName: "Safari",
+            title: "Tab A",
+            axFrame: CGRect(x: 200, y: 180, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let safari2 = WindowSnapshot(
+            windowID: 1302,
+            pid: 6003,
+            bundleIdentifier: "com.apple.Safari",
+            appName: "Safari",
+            title: "Tab B",
+            axFrame: CGRect(x: 220, y: 200, width: 900, height: 600),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        catalog.seedForTesting(
+            windows: [safari1, safari2],
+            onScreenWindowIDs: [1301, 1302],
+            liveWindowIDsByPID: [6003: [1301, 1302]],
+            focusedWindowIDByPID: [6003: 1301]
+        )
+        let sameAppGroup = try #require(coordinator.createGroup(from: [1301, 1302]))
+        #expect(sameAppGroup.activeWindowID == 1301)
+        #expect(coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 6003) == false)
+        #expect(sameAppGroup.activeWindowID == 1301)
+
+        // When 1302 becomes Safari's focused window, activation selects 1302.
+        catalog.seedForTesting(
+            windows: [safari1, safari2],
+            onScreenWindowIDs: [1302, 1301],
+            liveWindowIDsByPID: [6003: [1301, 1302]],
+            focusedWindowIDByPID: [6003: 1302]
+        )
+        #expect(coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 6003) == true)
+        #expect(sameAppGroup.activeWindowID == 1302)
+    }
 }
 
 

@@ -864,36 +864,147 @@ final class GroupCoordinator {
         }
     }
 
-    /// Handles an external unhide or activation (e.g. `⌘Tab` or Dock click) for an app
-    /// previously hidden by Ledge as an inactive tab, switching the group to that tab automatically
-    /// unless the app now owns an ungrouped window (e.g. a newly opened window).
+    /// Returns `true` if `pid` owns at least one inactive, non-minimized, non-fullscreen tab in any group.
+    func hasInactiveTab(for pid: pid_t) -> Bool {
+        groups.contains { group in
+            group.tabs.contains {
+                $0.pid == pid
+                    && $0.windowID != group.activeWindowID
+                    && !$0.isMinimized
+                    && !$0.isFullScreen
+            }
+        }
+    }
+
+    /// Handles an external unhide or activation (e.g. `⌘Tab`, Dock click, or Mission Control)
+    /// for any application owning a grouped tab:
+    /// 1. If the app was previously hidden by Ledge and owns no ungrouped windows, switches to
+    ///    its grouped tab immediately (preferring its focused window if known).
+    /// 2. If the app was not hidden by Ledge (e.g. multi-window app or app with helper windows)
+    ///    or now owns an ungrouped window:
+    ///    - Switches any group whose inactive tab is the app's focused/main window.
+    ///    - Updates any group where Dock activation raised an inactive tab of `pid` on-screen
+    ///      strictly in front of the group's active window, without stealing focus from another
+    ///      focused window of `pid`.
     @discardableResult
     func handleApplicationExternallyUnhiddenOrActivated(pid: pid_t) -> Bool {
-        guard hiddenByLedgePIDs.contains(pid) else {
+        let ownsAnyGroupedTab = groups.contains { group in
+            group.tabs.contains { $0.pid == pid }
+        }
+        guard ownsAnyGroupedTab || hiddenByLedgePIDs.contains(pid) else {
             return false
         }
 
+        let wasHiddenByLedge = hiddenByLedgePIDs.contains(pid)
         let groupedWindowIDsForPID = Set(
             groups.flatMap(\.tabs)
                 .filter { $0.pid == pid }
                 .map(\.windowID)
         )
-        if hasAnyUngroupedWindow(for: pid, groupedWindowIDs: groupedWindowIDsForPID) {
+        let focusedWindowID = windowCatalog.focusedWindowID(for: pid)
+
+        if wasHiddenByLedge {
+            if !hasAnyUngroupedWindow(for: pid, groupedWindowIDs: groupedWindowIDsForPID) {
+                if let focusedWindowID,
+                   let focusedGroup = group(containing: focusedWindowID),
+                   focusedGroup.activeWindowID != focusedWindowID,
+                   focusedGroup.tabs.contains(where: {
+                       $0.windowID == focusedWindowID && $0.pid == pid && !$0.isMinimized && !$0.isFullScreen
+                   }) {
+                    switchTab(in: focusedGroup.id, to: focusedWindowID)
+                    return true
+                }
+
+                for group in groups {
+                    if let inactiveTab = group.tabs.first(where: {
+                        $0.pid == pid && $0.windowID != group.activeWindowID
+                    }) {
+                        switchTab(in: group.id, to: inactiveTab.windowID)
+                        return true
+                    }
+                }
+
+                unhideIfHiddenByLedge(pid: pid)
+                return false
+            }
+
+            // App now owns an ungrouped window; unhide it so the new window is visible,
+            // then still inspect whether one of its grouped tabs came to the foreground.
             unhideIfHiddenByLedge(pid: pid)
-            return false
         }
 
-        for group in groups {
-            if let inactiveTab = group.tabs.first(where: {
-                $0.pid == pid && $0.windowID != group.activeWindowID
-            }) {
-                switchTab(in: group.id, to: inactiveTab.windowID)
-                return true
+        var didSwitchAnyGroup = false
+        var handledGroupIDs = Set<UUID>()
+        let onScreen = windowCatalog.currentOnScreenZOrder()
+
+        if let focusedWindowID,
+           let focusedGroup = group(containing: focusedWindowID),
+           focusedGroup.tabs.contains(where: {
+               $0.windowID == focusedWindowID && $0.pid == pid && !$0.isMinimized && !$0.isFullScreen
+           }) {
+            if focusedGroup.activeWindowID != focusedWindowID {
+                selectExternallyForegroundedTab(
+                    windowID: focusedWindowID,
+                    in: focusedGroup,
+                    onScreenWindows: onScreen
+                )
+                didSwitchAnyGroup = true
+            }
+            handledGroupIDs.insert(focusedGroup.id)
+        }
+
+        for group in groups where !handledGroupIDs.contains(group.id) {
+            let activeZ = onScreen[group.activeWindowID]
+            let foregroundCandidate = group.tabs
+                .filter {
+                    $0.pid == pid
+                        && !$0.isMinimized
+                        && !$0.isFullScreen
+                }
+                .compactMap { tab -> (TabItem, Int)? in
+                    guard let z = onScreen[tab.windowID] else { return nil }
+                    return (tab, z)
+                }
+                .min { $0.1 < $1.1 }
+
+            guard let (frontTab, frontZ) = foregroundCandidate,
+                  frontTab.windowID != group.activeWindowID else {
+                continue
+            }
+
+            let isInFrontOfActive = activeZ.map { frontZ < $0 } ?? true
+            if isInFrontOfActive {
+                selectExternallyForegroundedTab(
+                    windowID: frontTab.windowID,
+                    in: group,
+                    onScreenWindows: onScreen
+                )
+                didSwitchAnyGroup = true
             }
         }
 
-        unhideIfHiddenByLedge(pid: pid)
-        return false
+        return didSwitchAnyGroup
+    }
+
+    private func selectExternallyForegroundedTab(
+        windowID: CGWindowID,
+        in group: TabGroup,
+        onScreenWindows: [CGWindowID: Int]
+    ) {
+        if let tab = group.tabs.first(where: { $0.windowID == windowID }) {
+            hiddenByLedgePIDs.remove(tab.pid)
+        }
+        group.selectTab(windowID: windowID)
+        if let axWindow = windowCatalog.axWindow(for: windowID),
+           !framesApproximatelyEqual(axWindow.axFrame, group.canonicalAXFrame) {
+            applyFrame(group.canonicalAXFrame, to: windowID)
+        }
+        reconcileInactiveAppVisibility()
+        refreshPanel(
+            for: group,
+            onScreenWindows: onScreenWindows,
+            assumeActiveVisible: true
+        )
     }
 
     /// Reconciles visibility whenever an application opens a new window so any app previously

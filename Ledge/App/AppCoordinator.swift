@@ -73,6 +73,7 @@ final class AppCoordinator {
     private var initialRefreshRetryTask: Task<Void, Never>?
     private var spaceChangeRefreshTask: Task<Void, Never>?
     private var deferredPruneTask: Task<Void, Never>?
+    private var deferredActivationSyncTask: Task<Void, Never>?
 
     private(set) var isEngineActive = false
     private(set) var isLaunchingProfile = false
@@ -331,6 +332,8 @@ final class AppCoordinator {
         spaceChangeRefreshTask = nil
         deferredPruneTask?.cancel()
         deferredPruneTask = nil
+        deferredActivationSyncTask?.cancel()
+        deferredActivationSyncTask = nil
         eventLoopTask?.cancel()
         eventLoopTask = nil
         dragLoopTask?.cancel()
@@ -471,7 +474,29 @@ final class AppCoordinator {
             try? await Task.sleep(for: .milliseconds(250))
             guard let self, !Task.isCancelled, self.isEngineActive else { return }
             self.windowCatalog.refreshAllWindows()
+            if let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                self.groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: frontmostPID)
+            }
             self.groupCoordinator.handleActiveSpaceOrDisplayChanged()
+        }
+    }
+
+    private func scheduleDeferredActivationSync(for pid: pid_t) {
+        deferredActivationSyncTask?.cancel()
+        deferredActivationSyncTask = Task { [weak self] in
+            // Give WindowServer and slow/unhiding apps a brief window to finish ordering
+            // windows forward after a Dock click or Cmd+Tab activation.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard let self,
+                  !Task.isCancelled,
+                  self.isEngineActive,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+                return
+            }
+            if !self.groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: pid) {
+                self.windowCatalog.refreshAllWindows()
+                self.groupCoordinator.refreshAllPanels()
+            }
         }
     }
 
@@ -960,15 +985,25 @@ final class AppCoordinator {
             }
 
         case let .applicationUnhidden(pid):
+            deferredActivationSyncTask?.cancel()
+            deferredActivationSyncTask = nil
             if !groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: pid) {
                 windowCatalog.refreshAllWindows()
                 groupCoordinator.refreshAllPanels()
+                if groupCoordinator.hasInactiveTab(for: pid) {
+                    scheduleDeferredActivationSync(for: pid)
+                }
             }
 
         case let .applicationActivated(pid):
+            deferredActivationSyncTask?.cancel()
+            deferredActivationSyncTask = nil
             if !groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: pid) {
                 windowCatalog.refreshAllWindows()
                 groupCoordinator.refreshAllPanels()
+                if groupCoordinator.hasInactiveTab(for: pid) {
+                    scheduleDeferredActivationSync(for: pid)
+                }
             }
 
         case .applicationLaunched:

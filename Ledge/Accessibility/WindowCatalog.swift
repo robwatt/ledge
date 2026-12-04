@@ -25,20 +25,23 @@ final class WindowCatalog {
     private var testingOnScreenZOrder: [CGWindowID: Int]?
     private var testingExistingWindowIDs: Set<CGWindowID>?
     private var testingLiveWindowIDsByPID: [pid_t: Set<CGWindowID>]?
+    private var testingFocusedWindowIDByPID: [pid_t: CGWindowID]?
     private let currentProcessPID = ProcessInfo.processInfo.processIdentifier
 
-    /// Seeds synthetic snapshots, on-screen z-order, cross-Space existing window IDs, and
-    /// per-PID live WindowServer IDs for unit testing.
+    /// Seeds synthetic snapshots, on-screen z-order, cross-Space existing window IDs,
+    /// per-PID live WindowServer IDs, and per-PID focused window IDs for unit testing.
     func seedForTesting(
         windows: [WindowSnapshot],
         onScreenWindowIDs: [CGWindowID]? = nil,
         existingWindowIDs: Set<CGWindowID>? = nil,
-        liveWindowIDsByPID: [pid_t: Set<CGWindowID>]? = nil
+        liveWindowIDsByPID: [pid_t: Set<CGWindowID>]? = nil,
+        focusedWindowIDByPID: [pid_t: CGWindowID]? = nil
     ) {
         self.windows = windows
         self.axWindowsByID = [:]
         self.testingExistingWindowIDs = existingWindowIDs
         self.testingLiveWindowIDsByPID = liveWindowIDsByPID
+        self.testingFocusedWindowIDByPID = focusedWindowIDByPID
         if let onScreenWindowIDs {
             var map: [CGWindowID: Int] = [:]
             for (index, id) in onScreenWindowIDs.enumerated() {
@@ -113,6 +116,36 @@ final class WindowCatalog {
     /// Returns the live `AXWindow` handle for a tracked `CGWindowID`, if still known.
     func axWindow(for windowID: CGWindowID) -> AXWindow? {
         axWindowsByID[windowID]
+    }
+
+    /// Returns the `CGWindowID` of the focused (or fallback main) Accessibility window for `pid`.
+    func focusedWindowID(for pid: pid_t) -> CGWindowID? {
+        if let testingFocusedWindowIDByPID {
+            return testingFocusedWindowIDByPID[pid]
+        }
+        if testingOnScreenZOrder != nil || testingExistingWindowIDs != nil || testingLiveWindowIDsByPID != nil {
+            return nil
+        }
+        guard AXIsProcessTrusted() else {
+            return nil
+        }
+
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeoutSeconds)
+
+        for attribute in [kAXFocusedWindowAttribute, kAXMainWindowAttribute] {
+            var rawWindow: CFTypeRef?
+            let status = AXUIElementCopyAttributeValue(appElement, attribute as CFString, &rawWindow)
+            if status == .success,
+               let rawWindow,
+               CFGetTypeID(rawWindow) == AXUIElementGetTypeID() {
+                let element = unsafeBitCast(rawWindow, to: AXUIElement.self)
+                if let windowID = AXWindow(element: element, pid: pid).windowID {
+                    return windowID
+                }
+            }
+        }
+        return nil
     }
 
     /// Queries WindowServer's live compositor bounds for a single `CGWindowID` in AX coordinates
