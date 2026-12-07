@@ -729,13 +729,17 @@ final class GroupCoordinator {
     }
 
     /// Recomputes placement and z-order visibility for all active group panels.
-    func refreshAllPanels() {
+    func refreshAllPanels(allowCrossSpaceMove: Bool = true) {
         if !settings.isPaused {
             reconcileInactiveAppVisibility()
         }
         let onScreen = windowCatalog.currentOnScreenZOrder()
         for group in groups {
-            refreshPanel(for: group, onScreenWindows: onScreen)
+            refreshPanel(
+                for: group,
+                onScreenWindows: onScreen,
+                allowCrossSpaceMove: allowCrossSpaceMove
+            )
         }
     }
 
@@ -812,7 +816,11 @@ final class GroupCoordinator {
     /// Handles a move or resize notification from `AXObserver` outside of an active mouse drag.
     func handleWindowMovedOrResized(windowID: CGWindowID, axFrame: CGRect) {
         syncGuard.purgeExpired()
+        let displays = displayMetricsProvider()
         guard !syncGuard.isSuppressed(windowID: windowID),
+              axFrame.width >= 100,
+              axFrame.height >= 100,
+              displays.contains(where: { !$0.axFrame.intersection(axFrame).isNull }),
               let group = group(containing: windowID),
               group.activeWindowID == windowID else {
             return
@@ -826,7 +834,7 @@ final class GroupCoordinator {
         if let placement = CoordinateConverter.tabBarPlacement(
             forWindowAXFrame: axFrame,
             tabBarHeight: CGFloat(settings.tabBarHeight),
-            displays: displayMetricsProvider()
+            displays: displays
         ) {
             presenter.updatePanelFrame(for: group.id, appKitFrame: placement.panelAppKitFrame)
         }
@@ -854,6 +862,8 @@ final class GroupCoordinator {
                     applyFrame(group.canonicalAXFrame, to: windowID)
                 }
                 reconcileInactiveAppVisibility()
+            } else {
+                reconcileActiveWindowFrameIfNeeded(for: group, onScreenWindows: onScreen)
             }
             refreshPanel(for: group, onScreenWindows: onScreen)
         } else {
@@ -1107,8 +1117,73 @@ final class GroupCoordinator {
         }
     }
 
-    func handleActiveSpaceOrDisplayChanged() {
-        refreshAllPanels()
+    func handleActiveSpaceOrDisplayChanged(
+        reconcileFrames: Bool = true,
+        allowCrossSpaceMove: Bool = true
+    ) {
+        let onScreen = windowCatalog.currentOnScreenZOrder()
+        if reconcileFrames {
+            reconcileActiveWindowFramesFromLiveBounds(onScreenWindows: onScreen)
+        }
+        refreshAllPanels(allowCrossSpaceMove: allowCrossSpaceMove)
+    }
+
+    /// Reconciles each on-screen group's `canonicalAXFrame` against its active window's live
+    /// WindowServer bounds so Space switches, window tiling, display changes, or missed AX move
+    /// notifications can never leave a floating tab shelf misaligned with its window.
+    func reconcileActiveWindowFramesFromLiveBounds(
+        onScreenWindows: [CGWindowID: Int]? = nil
+    ) {
+        guard !settings.isPaused else { return }
+        let onScreen = onScreenWindows ?? windowCatalog.currentOnScreenZOrder()
+        for group in groups {
+            reconcileActiveWindowFrameIfNeeded(for: group, onScreenWindows: onScreen)
+        }
+    }
+
+    private func reconcileActiveWindowFrameIfNeeded(
+        for group: TabGroup,
+        onScreenWindows: [CGWindowID: Int]
+    ) {
+        guard !settings.isPaused,
+              shelfDragStartFrames[group.id] == nil,
+              deferredSyncTasks[group.id] == nil,
+              let activeTab = group.activeTab,
+              !activeTab.isMinimized,
+              !activeTab.isFullScreen,
+              !hiddenByLedgePIDs.contains(activeTab.pid),
+              onScreenWindows[activeTab.windowID] != nil else {
+            return
+        }
+
+        syncGuard.purgeExpired()
+        guard !syncGuard.isSuppressed(windowID: activeTab.windowID) else { return }
+
+        let displays = displayMetricsProvider()
+        guard !displays.isEmpty,
+              let liveFrame = windowCatalog.liveWindowServerAXFrame(for: activeTab.windowID),
+              isSubstantiallyOnDisplays(liveFrame, displays: displays) else {
+            return
+        }
+
+        if !framesApproximatelyEqual(liveFrame, group.canonicalAXFrame, tolerance: 1.5) {
+            group.canonicalAXFrame = liveFrame
+            enforceTopClearanceIfNeeded(for: group)
+            syncBackgroundWindows(in: group)
+        }
+    }
+
+    private func isSubstantiallyOnDisplays(_ axFrame: CGRect, displays: [DisplayMetrics]) -> Bool {
+        guard axFrame.width >= 100, axFrame.height >= 100 else { return false }
+        let totalArea = axFrame.width * axFrame.height
+        var visibleArea: CGFloat = 0
+        for display in displays {
+            let intersection = display.axFrame.intersection(axFrame)
+            if !intersection.isNull {
+                visibleArea += intersection.width * intersection.height
+            }
+        }
+        return visibleArea >= totalArea * 0.5
     }
 
     /// Immediately flushes any pending deferred background sync (called on mouse-up)
@@ -1398,7 +1473,8 @@ final class GroupCoordinator {
     private func refreshPanel(
         for group: TabGroup,
         onScreenWindows: [CGWindowID: Int],
-        assumeActiveVisible: Bool = false
+        assumeActiveVisible: Bool = false,
+        allowCrossSpaceMove: Bool = true
     ) {
         let displays = displayMetricsProvider()
         let placement = CoordinateConverter.tabBarPlacement(
@@ -1418,6 +1494,7 @@ final class GroupCoordinator {
             for: group,
             placement: placement,
             shouldShow: isActiveVisible,
+            allowCrossSpaceMove: allowCrossSpaceMove,
             actions: makeActions(for: group)
         )
     }

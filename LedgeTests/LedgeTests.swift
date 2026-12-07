@@ -288,6 +288,7 @@ private final class SpyTabBarPresenter: TabBarPresenting {
         let activeWindowID: CGWindowID
         let placement: TabBarPlacement?
         let shouldShow: Bool
+        let allowCrossSpaceMove: Bool
     }
 
     struct FastFrameUpdate {
@@ -304,6 +305,7 @@ private final class SpyTabBarPresenter: TabBarPresenting {
         for group: TabGroup,
         placement: TabBarPlacement?,
         shouldShow: Bool,
+        allowCrossSpaceMove: Bool,
         actions: TabBarActions
     ) {
         syncRecords.append(
@@ -311,7 +313,8 @@ private final class SpyTabBarPresenter: TabBarPresenting {
                 groupID: group.id,
                 activeWindowID: group.activeWindowID,
                 placement: placement,
-                shouldShow: shouldShow
+                shouldShow: shouldShow,
+                allowCrossSpaceMove: allowCrossSpaceMove
             )
         )
     }
@@ -1675,6 +1678,180 @@ struct Phase5FeaturesTests {
         )
         #expect(coordinator.handleApplicationExternallyUnhiddenOrActivated(pid: 6003) == true)
         #expect(sameAppGroup.activeWindowID == 1302)
+    }
+
+    @Test("Space switch and focus reconcile drifted multi-group shelves while ignoring mid-swipe off-screen frames")
+    func multiGroupSpaceSwitchReconcilesLiveWindowBounds() throws {
+        let suiteName = "com.raw.Ledge.tests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let settings = LedgeSettings(defaults: defaults)
+        let catalog = WindowCatalog()
+        let presenter = SpyTabBarPresenter()
+        let visibility = SpyAppVisibilityController()
+        let display = DisplayMetrics(
+            axFrame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+            axVisibleFrame: CGRect(x: 0, y: 37, width: 1512, height: 945),
+            primaryScreenHeight: 982
+        )
+
+        let coordinator = GroupCoordinator(
+            windowCatalog: catalog,
+            settings: settings,
+            presenter: presenter,
+            visibilityController: visibility,
+            displayMetricsProvider: { [display] }
+        )
+
+        // Two groups initially centered/overlapping on the same desktop.
+        let leftA = WindowSnapshot(
+            windowID: 1401,
+            pid: 7001,
+            bundleIdentifier: "notion.id",
+            appName: "Notion",
+            title: "Projects",
+            axFrame: CGRect(x: 140, y: 120, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let leftB = WindowSnapshot(
+            windowID: 1402,
+            pid: 7002,
+            bundleIdentifier: "com.google.Chrome",
+            appName: "Google Chrome",
+            title: "Docs",
+            axFrame: CGRect(x: 140, y: 120, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        let rightA = WindowSnapshot(
+            windowID: 1403,
+            pid: 7003,
+            bundleIdentifier: "com.antigravity.ide",
+            appName: "Antigravity IDE",
+            title: "New Conversation",
+            axFrame: CGRect(x: 180, y: 120, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 2
+        )
+        let rightB = WindowSnapshot(
+            windowID: 1404,
+            pid: 7004,
+            bundleIdentifier: "com.apple.Terminal",
+            appName: "Terminal",
+            title: "zsh",
+            axFrame: CGRect(x: 180, y: 120, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 3
+        )
+
+        catalog.seedForTesting(
+            windows: [leftA, leftB, rightA, rightB],
+            onScreenWindowIDs: [1401, 1402, 1403, 1404],
+            liveWindowIDsByPID: [
+                7001: [1401],
+                7002: [1402],
+                7003: [1403],
+                7004: [1404],
+            ]
+        )
+
+        let leftGroup = try #require(coordinator.createGroup(from: [1401, 1402]))
+        let rightGroup = try #require(coordinator.createGroup(from: [1403, 1404]))
+
+        // Clear initial create-group programmatic suppression by simulating an elapsed window via direct move rejection test.
+        // 1. A completely off-screen mid-Space-swipe move MUST be ignored so canonicalAXFrame isn't corrupted.
+        coordinator.handleWindowMovedOrResized(
+            windowID: 1401,
+            axFrame: CGRect(x: -1600, y: 120, width: 740, height: 700)
+        )
+        #expect(leftGroup.canonicalAXFrame == CGRect(x: 140, y: 120, width: 740, height: 700))
+
+        // 2. Immediate Space-change pass disables cross-Space panel moves and skips adopting transient mid-swipe bounds.
+        let midSwipeLeftA = WindowSnapshot(
+            windowID: 1401,
+            pid: 7001,
+            bundleIdentifier: "notion.id",
+            appName: "Notion",
+            title: "Projects",
+            axFrame: CGRect(x: -500, y: 120, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        catalog.seedForTesting(
+            windows: [midSwipeLeftA, leftB, rightA, rightB],
+            onScreenWindowIDs: [1401, 1403],
+            liveWindowIDsByPID: [
+                7001: [1401],
+                7002: [1402],
+                7003: [1403],
+                7004: [1404],
+            ]
+        )
+        presenter.syncRecords.removeAll()
+        coordinator.handleActiveSpaceOrDisplayChanged(
+            reconcileFrames: false,
+            allowCrossSpaceMove: false
+        )
+        #expect(leftGroup.canonicalAXFrame == CGRect(x: 140, y: 120, width: 740, height: 700))
+        #expect(presenter.syncRecords.allSatisfy { $0.allowCrossSpaceMove == false })
+
+        // Even with `reconcileFrames: true`, a window >50% off-display mid-swipe is NOT adopted.
+        coordinator.handleActiveSpaceOrDisplayChanged(reconcileFrames: true, allowCrossSpaceMove: true)
+        #expect(leftGroup.canonicalAXFrame == CGRect(x: 140, y: 120, width: 740, height: 700))
+
+        // 3. Once settled side-by-side (left tiled at x=0, right tiled at x=760), settled Space reconciliation
+        //    re-aligns BOTH groups' canonical frames and floating tab shelf panels to their real WindowServer frames.
+        let settledLeftA = WindowSnapshot(
+            windowID: 1401,
+            pid: 7001,
+            bundleIdentifier: "notion.id",
+            appName: "Notion",
+            title: "Projects",
+            axFrame: CGRect(x: 0, y: 100, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 0
+        )
+        let settledRightA = WindowSnapshot(
+            windowID: 1403,
+            pid: 7003,
+            bundleIdentifier: "com.antigravity.ide",
+            appName: "Antigravity IDE",
+            title: "New Conversation",
+            axFrame: CGRect(x: 760, y: 100, width: 740, height: 700),
+            isMinimized: false,
+            isFullScreen: false,
+            zOrderIndex: 1
+        )
+        catalog.seedForTesting(
+            windows: [settledLeftA, leftB, settledRightA, rightB],
+            onScreenWindowIDs: [1401, 1403],
+            liveWindowIDsByPID: [
+                7001: [1401],
+                7002: [1402],
+                7003: [1403],
+                7004: [1404],
+            ]
+        )
+        presenter.syncRecords.removeAll()
+        coordinator.handleActiveSpaceOrDisplayChanged(reconcileFrames: true, allowCrossSpaceMove: true)
+
+        #expect(leftGroup.canonicalAXFrame == CGRect(x: 0, y: 100, width: 740, height: 700))
+        #expect(rightGroup.canonicalAXFrame == CGRect(x: 760, y: 100, width: 740, height: 700))
+
+        let leftRecord = try #require(presenter.syncRecords.last { $0.groupID == leftGroup.id })
+        let rightRecord = try #require(presenter.syncRecords.last { $0.groupID == rightGroup.id })
+        #expect(leftRecord.placement?.panelAXFrame.origin.x == 6)
+        #expect(rightRecord.placement?.panelAXFrame.origin.x == 766)
+        #expect(leftRecord.allowCrossSpaceMove == true)
+        #expect(rightRecord.allowCrossSpaceMove == true)
     }
 }
 

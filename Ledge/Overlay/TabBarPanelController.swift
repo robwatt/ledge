@@ -11,6 +11,7 @@ protocol TabBarPresenting: AnyObject {
         for group: TabGroup,
         placement: TabBarPlacement?,
         shouldShow: Bool,
+        allowCrossSpaceMove: Bool,
         actions: TabBarActions
     )
     /// Fast-path geometry update used during active window drags — moves or resizes the panel
@@ -18,6 +19,23 @@ protocol TabBarPresenting: AnyObject {
     func updatePanelFrame(for groupID: UUID, appKitFrame: CGRect)
     func removePanel(for groupID: UUID)
     func removeAllPanels()
+}
+
+extension TabBarPresenting {
+    func syncPanel(
+        for group: TabGroup,
+        placement: TabBarPlacement?,
+        shouldShow: Bool,
+        actions: TabBarActions
+    ) {
+        syncPanel(
+            for: group,
+            placement: placement,
+            shouldShow: shouldShow,
+            allowCrossSpaceMove: true,
+            actions: actions
+        )
+    }
 }
 
 /// Manages one `TabBarPanel` and SwiftUI `NSHostingView` per active `TabGroup`,
@@ -40,24 +58,33 @@ final class TabBarPanelController: TabBarPresenting {
         for group: TabGroup,
         placement: TabBarPlacement?,
         shouldShow: Bool,
+        allowCrossSpaceMove: Bool,
         actions: TabBarActions
     ) {
-        guard let placement else {
+        guard shouldShow, let placement, group.activeWindowID != 0 else {
             entriesByGroupID[group.id]?.panel.orderOut(nil)
             return
         }
 
         let entry = panelEntry(for: group, initialFrame: placement.panelAppKitFrame, actions: actions)
         applyAppearance(to: entry.panel)
-        applyFrame(placement.panelAppKitFrame, to: entry.panel)
 
-        if shouldShow, group.activeWindowID != 0 {
-            // Order directly above the active grouped window in normal window level so the
-            // shelf stays pinned to its window without bleeding over unrelated apps.
-            entry.panel.order(.above, relativeTo: Int(group.activeWindowID))
-        } else {
+        // During the start of a virtual Space swipe, outgoing-Space windows can momentarily
+        // still appear in WindowServer's on-screen list. Avoid calling `order(.above)` on a
+        // panel that belongs to another Space (`!isOnActiveSpace`) until the transition settles,
+        // otherwise `.moveToActiveSpace` would pull the outgoing Space's shelf onto the new Space.
+        if entry.panel.isVisible && !entry.panel.isOnActiveSpace {
+            guard allowCrossSpaceMove else { return }
             entry.panel.orderOut(nil)
         }
+
+        applyFrame(placement.panelAppKitFrame, to: entry.panel)
+        // Order directly above the active grouped window in normal window level so the
+        // shelf stays pinned to its window without bleeding over unrelated apps.
+        entry.panel.order(.above, relativeTo: Int(group.activeWindowID))
+        // Re-enforce exact frame after Space/z-order transition in case WindowServer shifted
+        // the panel while attaching it to the active Space.
+        applyFrame(placement.panelAppKitFrame, to: entry.panel)
     }
 
     func updatePanelFrame(for groupID: UUID, appKitFrame: CGRect) {
@@ -130,6 +157,7 @@ final class TabBarPanelController: TabBarPresenting {
         let hostingView = NSHostingView(
             rootView: TabBarView(group: group, settings: settings, actions: actions)
         )
+        hostingView.sizingOptions = []
         hostingView.autoresizingMask = [.width, .height]
         panel.contentView = hostingView
 

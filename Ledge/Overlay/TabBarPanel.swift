@@ -37,6 +37,13 @@ final class TabBarPanel: NSPanel {
     override var canBecomeMain: Bool {
         false
     }
+
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        // Coordinates are already clamped against the target display's visible frame by
+        // `CoordinateConverter.tabBarPlacement`; prevent AppKit from silently shifting
+        // the panel across virtual Spaces or multi-monitor boundaries.
+        frameRect
+    }
 }
 
 extension ShelfAppearance {

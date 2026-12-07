@@ -404,7 +404,11 @@ final class AppCoordinator {
                 named: NSApplication.didChangeScreenParametersNotification
             ) {
                 guard let self else { return }
-                self.groupCoordinator.handleActiveSpaceOrDisplayChanged()
+                self.groupCoordinator.handleActiveSpaceOrDisplayChanged(
+                    reconcileFrames: true,
+                    allowCrossSpaceMove: true
+                )
+                self.scheduleSpaceChangeRefresh()
             }
         }
     }
@@ -469,15 +473,23 @@ final class AppCoordinator {
     private func scheduleSpaceChangeRefresh() {
         spaceChangeRefreshTask?.cancel()
         spaceChangeRefreshTask = Task { [weak self] in
-            // Re-sync after the macOS Spaces swipe animation settles so newly on-screen
-            // grouped windows always regain their floating tab shelves.
-            try? await Task.sleep(for: .milliseconds(250))
-            guard let self, !Task.isCancelled, self.isEngineActive else { return }
-            self.windowCatalog.refreshAllWindows()
-            if let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
-                self.groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: frontmostPID)
+            // Re-sync across multiple stages so both fast keyboard Space switches (~150 ms)
+            // and slower trackpad Spaces swipe animations (~400–800 ms) finish cleanly:
+            // outgoing-Space panels are ordered out once their windows leave on-screen z-order,
+            // and incoming-Space panels snap to each active window's settled WindowServer bounds.
+            let stepDelays: [Duration] = [.milliseconds(150), .milliseconds(300), .milliseconds(450)]
+            for delay in stepDelays {
+                try? await Task.sleep(for: delay)
+                guard let self, !Task.isCancelled, self.isEngineActive else { return }
+                self.windowCatalog.refreshAllWindows()
+                if let frontmostPID = NSWorkspace.shared.frontmostApplication?.processIdentifier {
+                    self.groupCoordinator.handleApplicationExternallyUnhiddenOrActivated(pid: frontmostPID)
+                }
+                self.groupCoordinator.handleActiveSpaceOrDisplayChanged(
+                    reconcileFrames: true,
+                    allowCrossSpaceMove: true
+                )
             }
-            self.groupCoordinator.handleActiveSpaceOrDisplayChanged()
         }
     }
 
@@ -1012,7 +1024,13 @@ final class AppCoordinator {
 
         case .activeSpaceChanged:
             windowCatalog.refreshAllWindows()
-            groupCoordinator.handleActiveSpaceOrDisplayChanged()
+            // Avoid adopting mid-swipe bounds or yanking outgoing-Space panels onto the new Space
+            // before the macOS Spaces transition animation settles; `scheduleSpaceChangeRefresh()`
+            // completes the settled sync immediately afterwards.
+            groupCoordinator.handleActiveSpaceOrDisplayChanged(
+                reconcileFrames: false,
+                allowCrossSpaceMove: false
+            )
             scheduleSpaceChangeRefresh()
         }
     }
