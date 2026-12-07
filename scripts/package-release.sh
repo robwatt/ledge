@@ -118,13 +118,25 @@ if [[ -z "${DEVICE}" || -z "${MOUNT_DIR}" ]]; then
 fi
 
 SETFILE_BIN="$(xcrun -f SetFile 2>/dev/null || true)"
+chflags hidden "${MOUNT_DIR}/.background" || true
 if [[ -n "${SETFILE_BIN}" ]]; then
     "${SETFILE_BIN}" -a V "${MOUNT_DIR}/.background" || true
+fi
+
+APP_ICON_ICNS="${APP_PATH}/Contents/Resources/AppIcon.icns"
+if [[ -f "${APP_ICON_ICNS}" ]]; then
+    cp "${APP_ICON_ICNS}" "${MOUNT_DIR}/.VolumeIcon.icns"
+    chflags hidden "${MOUNT_DIR}/.VolumeIcon.icns" || true
+    if [[ -n "${SETFILE_BIN}" ]]; then
+        "${SETFILE_BIN}" -a V "${MOUNT_DIR}/.VolumeIcon.icns" || true
+    fi
 fi
 
 MOUNT_NAME="$(basename "${MOUNT_DIR}")"
 
 # Configure Finder window size, hidden chrome, Retina background, and centered left-to-right icons.
+# Also tuck hidden metadata items well below the 640x400 viewport so they never overlap the
+# installer artwork even when Finder's "Show Hidden Files" (Cmd+Shift+.) is enabled.
 osascript <<APPLESCRIPT
 tell application "Finder"
     set targetDisk to disk "${MOUNT_NAME}"
@@ -142,10 +154,22 @@ tell application "Finder"
         set background picture of viewOptions to file ".background:dmg-background.tiff"
         set position of item "Ledge.app" of container window to {173, 186}
         set position of item "Applications" of container window to {467, 186}
+        try
+            set position of item ".background" of container window to {200, 700}
+        end try
+        try
+            set position of item ".VolumeIcon.icns" of container window to {360, 700}
+        end try
         close
         open
         delay 0.6
         set the bounds of container window to {160, 120, 800, 548}
+        try
+            set position of item ".background" of container window to {200, 700}
+        end try
+        try
+            set position of item ".VolumeIcon.icns" of container window to {360, 700}
+        end try
         update without registering applications
         delay 1.0
         close
@@ -153,10 +177,13 @@ tell application "Finder"
 end tell
 APPLESCRIPT
 
-APP_ICON_ICNS="${APP_PATH}/Contents/Resources/AppIcon.icns"
+# Ensure .VolumeIcon.icns is present, hidden, and enabled as the custom volume icon after Finder closes
+# (Finder can strip .VolumeIcon.icns during layout while preserving its .DS_Store Iloc position).
 if [[ -f "${APP_ICON_ICNS}" ]]; then
     cp "${APP_ICON_ICNS}" "${MOUNT_DIR}/.VolumeIcon.icns"
+    chflags hidden "${MOUNT_DIR}/.VolumeIcon.icns" || true
     if [[ -n "${SETFILE_BIN}" ]]; then
+        "${SETFILE_BIN}" -a V "${MOUNT_DIR}/.VolumeIcon.icns" || true
         "${SETFILE_BIN}" -a C "${MOUNT_DIR}" || true
     fi
 fi
