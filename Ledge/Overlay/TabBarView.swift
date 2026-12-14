@@ -107,16 +107,28 @@ struct TabBarView: View {
                 tabStripContent
                     .fixedSize(horizontal: true, vertical: false)
 
-                ScrollView(.horizontal, showsIndicators: false) {
-                    tabStripContent
+                ScrollViewReader { scrollProxy in
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        tabStripContent
+                    }
+                    .onChange(of: group.activeWindowID) { _, activeID in
+                        withAnimation(.snappy(duration: 0.2)) {
+                            scrollProxy.scrollTo(activeID, anchor: .center)
+                        }
+                    }
+                    .onAppear {
+                        scrollProxy.scrollTo(group.activeWindowID, anchor: .center)
+                    }
                 }
             }
+            .layoutPriority(1)
             .coordinateSpace(name: Self.tabStripCoordinateSpace)
 
             // Open shelf space acts as a native-feeling draggable bar for moving the whole group.
             shelfDragRegion
 
             trailingControls
+                .layoutPriority(2)
         }
         .padding(.horizontal, 5)
         .padding(.vertical, 3)
