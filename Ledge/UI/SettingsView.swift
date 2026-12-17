@@ -41,6 +41,13 @@ struct SettingsView: View {
         .onAppear {
             coordinator.permissions.refreshStatus()
         }
+        .task {
+            for await _ in NotificationCenter.default.notifications(
+                named: NSApplication.didBecomeActiveNotification
+            ) {
+                coordinator.permissions.refreshStatus()
+            }
+        }
     }
 }
 
@@ -123,18 +130,22 @@ private struct GeneralSettingsTab: View {
             Section("Permissions") {
                 HStack {
                     Label(
-                        permissions.isAccessibilityGranted ? "Accessibility Granted" : "Accessibility Required",
-                        systemImage: permissions.isAccessibilityGranted
-                            ? "checkmark.shield.fill"
-                            : "exclamationmark.shield.fill"
+                        permissionsStatusTitle,
+                        systemImage: permissionsStatusIcon
                     )
-                    .foregroundStyle(permissions.isAccessibilityGranted ? .green : .orange)
+                    .foregroundStyle(permissionsStatusColor)
 
                     Spacer()
 
                     Button("Open System Settings") {
                         permissions.openAccessibilitySettings()
                     }
+                }
+
+                if permissions.usesSystemProtectionOverrideFlow {
+                    Text(permissionsGuidanceFooter)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
             }
 
@@ -154,6 +165,50 @@ private struct GeneralSettingsTab: View {
         }
         .onChange(of: settings.shelfAppearance) { _, _ in
             onLayoutPreferenceChanged()
+        }
+    }
+
+    private var permissionsStatusTitle: String {
+        switch permissions.accessLevel {
+        case .fullAccess:
+            permissions.usesSystemProtectionOverrideFlow
+                ? "Full Window Control Granted"
+                : "Accessibility Granted"
+        case .selectedApps:
+            "Selected Apps Only"
+        case .notGranted:
+            permissions.usesSystemProtectionOverrideFlow
+                ? "Window Control Required"
+                : "Accessibility Required"
+        }
+    }
+
+    private var permissionsStatusIcon: String {
+        switch permissions.accessLevel {
+        case .fullAccess:
+            "checkmark.shield.fill"
+        case .selectedApps, .notGranted:
+            "exclamationmark.shield.fill"
+        }
+    }
+
+    private var permissionsStatusColor: Color {
+        switch permissions.accessLevel {
+        case .fullAccess:
+            .green
+        case .selectedApps, .notGranted:
+            .orange
+        }
+    }
+
+    private var permissionsGuidanceFooter: String {
+        switch permissions.accessLevel {
+        case .fullAccess:
+            "Managed in \(permissions.settingsPathDescription). After installing an updated release, remove (−) and re-add (+) Ledge if permission resets."
+        case .selectedApps:
+            "Ledge can currently group only the apps you selected. Choose Override System Protections in \(permissions.settingsPathDescription) to group windows from all apps."
+        case .notGranted:
+            "In \(permissions.settingsPathDescription), remove (−) any older Ledge entry, then click + to add Ledge and allow Override System Protections."
         }
     }
 }

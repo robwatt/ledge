@@ -1855,4 +1855,151 @@ struct Phase5FeaturesTests {
     }
 }
 
+@Suite("PermissionsManager")
+@MainActor
+struct PermissionsManagerTests {
+    @Test("Maps macOS versions to the correct Privacy & Security pane names and flow mode")
+    func osVersionMapping() {
+        let tahoe = OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0)
+        #expect(PermissionsManager.isSystemProtectionOverrideVersion(tahoe) == false)
+        #expect(PermissionsManager.settingsPaneName(for: tahoe) == "Accessibility")
+
+        let goldenGateEarly = OperatingSystemVersion(majorVersion: 27, minorVersion: 2, patchVersion: 0)
+        #expect(PermissionsManager.isSystemProtectionOverrideVersion(goldenGateEarly) == false)
+        #expect(PermissionsManager.settingsPaneName(for: goldenGateEarly) == "Device Control and Data Access")
+
+        let goldenGate273 = OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0)
+        #expect(PermissionsManager.isSystemProtectionOverrideVersion(goldenGate273) == true)
+        #expect(PermissionsManager.settingsPaneName(for: goldenGate273) == "System & App Protection Override")
+
+        let futureMacOS = OperatingSystemVersion(majorVersion: 28, minorVersion: 0, patchVersion: 0)
+        #expect(PermissionsManager.isSystemProtectionOverrideVersion(futureMacOS) == true)
+        #expect(PermissionsManager.settingsPaneName(for: futureMacOS) == "System & App Protection Override")
+    }
+
+    @Test("On macOS 27.3+, requesting permission registers with TCC and opens System Settings directly")
+    func requestPermissionOpensSettingsOnMacOS273() {
+        var promptCalls: [Bool] = []
+        var openedURLs: [URL] = []
+
+        let manager = PermissionsManager(
+            osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0),
+            trustChecker: { prompt in
+                promptCalls.append(prompt)
+                return .notGranted
+            },
+            urlOpener: { url in
+                openedURLs.append(url)
+                return true
+            }
+        )
+        defer { manager.stopPolling() }
+
+        #expect(promptCalls == [false])
+        #expect(openedURLs.isEmpty)
+
+        manager.requestAccessibilityPermission()
+
+        // Registers the request once (for Recently Requested) and immediately opens System Settings.
+        #expect(promptCalls == [false, true])
+        #expect(openedURLs == [PermissionsManager.settingsURLCandidates[0]])
+        #expect(manager.usesSystemProtectionOverrideFlow == true)
+    }
+
+    @Test("On macOS < 27.3, requesting permission relies on the native prompt without duplicating Settings open")
+    func requestPermissionPre273DoesNotOpenSettings() {
+        var promptCalls: [Bool] = []
+        var openedURLs: [URL] = []
+
+        let manager = PermissionsManager(
+            osVersion: OperatingSystemVersion(majorVersion: 26, minorVersion: 4, patchVersion: 0),
+            trustChecker: { prompt in
+                promptCalls.append(prompt)
+                return .notGranted
+            },
+            urlOpener: { url in
+                openedURLs.append(url)
+                return true
+            }
+        )
+        defer { manager.stopPolling() }
+
+        manager.requestAccessibilityPermission()
+
+        #expect(promptCalls == [false, true])
+        #expect(openedURLs.isEmpty)
+        #expect(manager.usesSystemProtectionOverrideFlow == false)
+    }
+
+    @Test("openAccessibilitySettings falls back across URL candidates until one succeeds")
+    func openSettingsFallsBackAcrossCandidates() {
+        var promptCalls: [Bool] = []
+        var attemptedURLs: [URL] = []
+
+        let manager = PermissionsManager(
+            osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0),
+            trustChecker: { prompt in
+                promptCalls.append(prompt)
+                return .notGranted
+            },
+            urlOpener: { url in
+                attemptedURLs.append(url)
+                return attemptedURLs.count == 2
+            }
+        )
+        defer { manager.stopPolling() }
+
+        manager.openAccessibilitySettings()
+
+        #expect(promptCalls == [false, true])
+        #expect(attemptedURLs == Array(PermissionsManager.settingsURLCandidates.prefix(2)))
+    }
+
+    @Test("Tracks partial selected-apps access vs full access and fires change callbacks appropriately")
+    func accessLevelTransitions() {
+        var currentLevel: AccessibilityAccessLevel = .notGranted
+        var statusChanges: [Bool] = []
+        var levelChanges: [AccessibilityAccessLevel] = []
+
+        let manager = PermissionsManager(
+            osVersion: OperatingSystemVersion(majorVersion: 27, minorVersion: 3, patchVersion: 0),
+            trustChecker: { _ in currentLevel },
+            urlOpener: { _ in true }
+        )
+        manager.onStatusChanged = { granted in
+            statusChanges.append(granted)
+        }
+        manager.onAccessLevelChanged = { level in
+            levelChanges.append(level)
+        }
+
+        #expect(manager.isAccessibilityGranted == false)
+        #expect(manager.isLimitedToSelectedApps == false)
+
+        // Granting "Choose Apps" enables Ledge while flagging partial access.
+        currentLevel = .selectedApps
+        #expect(manager.refreshStatus() == true)
+        #expect(manager.isAccessibilityGranted == true)
+        #expect(manager.isLimitedToSelectedApps == true)
+        #expect(statusChanges == [true])
+        #expect(levelChanges == [.selectedApps])
+
+        // Upgrading to "Override System Protections" notifies access-level observers without re-toggling granted bool.
+        currentLevel = .fullAccess
+        #expect(manager.refreshStatus() == true)
+        #expect(manager.isAccessibilityGranted == true)
+        #expect(manager.isLimitedToSelectedApps == false)
+        #expect(statusChanges == [true])
+        #expect(levelChanges == [.selectedApps, .fullAccess])
+
+        // Revoking access transitions back to notGranted.
+        currentLevel = .notGranted
+        #expect(manager.refreshStatus() == false)
+        #expect(manager.isAccessibilityGranted == false)
+        #expect(statusChanges == [true, false])
+        #expect(levelChanges == [.selectedApps, .fullAccess, .notGranted])
+    }
+}
+
+
 

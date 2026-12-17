@@ -85,7 +85,10 @@ final class AXObserverManager {
         let appElement: AXUIElement
         let runLoopSource: CFRunLoopSource
         let context: AXObserverCallbackContext
+        let registeredNotifications: [String]
     }
+
+    private static let axMessagingTimeoutSeconds: Float = 0.25
 
     private static let observedNotifications: [String] = [
         kAXMovedNotification,
@@ -144,12 +147,61 @@ final class AXObserverManager {
         entriesByPID.count
     }
 
+    /// Validates existing observer registrations and attaches observers to any newly authorized
+    /// running applications (for example, after macOS 27.3 per-app grants, revocations, or upgrades).
+    /// Pass `rebuildExisting: true` after a permission-level transition to recreate observers cleanly.
+    func refreshObservers(rebuildExisting: Bool = false) {
+        guard isRunning else { return }
+
+        if rebuildExisting {
+            for pid in Array(entriesByPID.keys) {
+                detachObserver(for: pid)
+            }
+        } else {
+            for pid in Array(entriesByPID.keys) {
+                pruneObserverIfInvalidated(for: pid)
+            }
+        }
+
+        attachToRunningApplications()
+    }
+
     // MARK: - Observer Attachment
 
     private func attachToRunningApplications() {
         for app in NSWorkspace.shared.runningApplications {
             guard shouldObserve(application: app) else { continue }
             attachObserver(for: app.processIdentifier)
+        }
+    }
+
+    private func ensureObserver(for pid: pid_t) {
+        pruneObserverIfInvalidated(for: pid)
+        attachObserver(for: pid)
+    }
+
+    /// Verifies that an existing `AXObserver` registration is still live on the target process.
+    /// Preserves healthy registrations (`.notificationAlreadyRegistered`) and transient busy-app
+    /// failures (`.cannotComplete`), while pruning definitively invalidated or dropped entries so
+    /// `attachObserver(for:)` can rebuild them cleanly when authorized.
+    private func pruneObserverIfInvalidated(for pid: pid_t) {
+        guard let entry = entriesByPID[pid] else { return }
+        guard let probeNotification = entry.registeredNotifications.first else {
+            detachObserver(for: pid)
+            return
+        }
+        let refcon = Unmanaged.passUnretained(entry.context).toOpaque()
+        let status = AXObserverAddNotification(
+            entry.observer,
+            entry.appElement,
+            probeNotification as CFString,
+            refcon
+        )
+        switch status {
+        case .notificationAlreadyRegistered, .cannotComplete:
+            return
+        default:
+            detachObserver(for: pid)
         }
     }
 
@@ -172,10 +224,11 @@ final class AXObserverManager {
         }
 
         let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, Self.axMessagingTimeoutSeconds)
         let context = AXObserverCallbackContext(pid: pid, continuation: continuation)
         let refcon = Unmanaged.passUnretained(context).toOpaque()
 
-        var registeredCount = 0
+        var registeredNotifications: [String] = []
         for notification in Self.observedNotifications {
             let status = AXObserverAddNotification(
                 observer,
@@ -184,11 +237,15 @@ final class AXObserverManager {
                 refcon
             )
             if status == .success || status == .notificationAlreadyRegistered {
-                registeredCount += 1
+                registeredNotifications.append(notification)
+            } else if status == .cannotComplete || status == .apiDisabled {
+                // Stop immediately if the target app is unresponsive or unauthorized so we never
+                // stall the main actor across all 10 registration calls.
+                break
             }
         }
 
-        guard registeredCount > 0 else { return }
+        guard !registeredNotifications.isEmpty else { return }
 
         let runLoopSource = AXObserverGetRunLoopSource(observer)
         CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .defaultMode)
@@ -197,7 +254,8 @@ final class AXObserverManager {
             observer: observer,
             appElement: appElement,
             runLoopSource: runLoopSource,
-            context: context
+            context: context,
+            registeredNotifications: registeredNotifications
         )
     }
 
@@ -238,21 +296,29 @@ final class AXObserverManager {
             }
         }
 
-        let activateTask = Task {
+        let activateTask = Task { [weak self] in
             for await notification in center.notifications(named: NSWorkspace.didActivateApplicationNotification) {
-                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                guard let self,
+                      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
                     continue
                 }
                 continuation.yield(.applicationActivated(pid: app.processIdentifier))
+                if self.shouldObserve(application: app) {
+                    self.ensureObserver(for: app.processIdentifier)
+                }
             }
         }
 
-        let unhideTask = Task {
+        let unhideTask = Task { [weak self] in
             for await notification in center.notifications(named: NSWorkspace.didUnhideApplicationNotification) {
-                guard let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
+                guard let self,
+                      let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else {
                     continue
                 }
                 continuation.yield(.applicationUnhidden(pid: app.processIdentifier))
+                if self.shouldObserve(application: app) {
+                    self.ensureObserver(for: app.processIdentifier)
+                }
             }
         }
 

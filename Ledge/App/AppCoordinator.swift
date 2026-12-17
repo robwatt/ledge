@@ -113,6 +113,12 @@ final class AppCoordinator {
         resolvedPermissions.onStatusChanged = { [weak self] _ in
             self?.syncEngineState()
         }
+        resolvedPermissions.onAccessLevelChanged = { [weak self] level in
+            guard let self, self.isEngineActive, level.isGranted else { return }
+            self.observerManager.refreshObservers(rebuildExisting: true)
+            self.windowCatalog.refreshAllWindows()
+            self.groupCoordinator.refreshAllPanels()
+        }
     }
 
     /// Bootstraps permission checking and starts window tracking if authorized.
@@ -152,6 +158,7 @@ final class AppCoordinator {
         permissions.refreshStatus()
         syncEngineState()
         if isEngineActive {
+            observerManager.refreshObservers()
             windowCatalog.refreshAllWindows()
             pruneClosedGroupedWindows()
             groupCoordinator.refreshAllPanels()

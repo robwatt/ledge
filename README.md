@@ -56,7 +56,7 @@ Windows from different apps (Chrome, App Store, and Finder) grouped under a sing
 
 - **macOS 26 (Tahoe)** or later (required for native SwiftUI Liquid Glass APIs)
 - **Xcode 26** or later (Swift 6)
-- **Accessibility permission** (`System Settings → Privacy & Security → Accessibility`)
+- **Window Control Permission** (`System Settings → Privacy & Security → System & App Protection Override` on macOS 27.3+, or `Accessibility` on earlier macOS versions)
   - *Screen Recording permission is **not** required.*
   - *Disabling System Integrity Protection (SIP) is **not** required.*
 
@@ -68,7 +68,11 @@ Prebuilt releases are published on the [GitHub Releases](https://github.com/robw
 
 1. Download the latest `Ledge-<version>.dmg` (or `Ledge-<version>.zip`) from [Releases](https://github.com/robwatt/ledge/releases/latest).
 2. Open the `.dmg` and drag **Ledge.app** into your **Applications** folder.
-3. Launch **Ledge** from Applications and grant **Accessibility** access when prompted (**System Settings → Privacy & Security → Accessibility**).
+3. Launch **Ledge** from Applications and grant window control permission:
+   - **macOS 27.3+:** Click **Open System Settings** in the Ledge menu bar popover to open **System Settings → Privacy & Security → System & App Protection Override**, click **`+`**, select **Ledge** (under *Recently Requested* or *Applications*), and choose **Override System Protections** (or **Choose Apps** to allow specific apps only).
+   - **macOS 26 – 27.2:** Click **Grant Permission** and enable **Ledge** in **System Settings → Privacy & Security → Accessibility** (or **Device Control and Data Access**).
+
+> **Upgrading Ad-Hoc Signed Releases on macOS 27.3+:** Because releases are ad-hoc signed, replacing `Ledge.app` with a newer version changes its code signature hash and resets TCC trust. If Ledge asks for permission again after an update, select the older **Ledge** entry in **System Settings → Privacy & Security → System & App Protection Override**, click **`−`** to remove it, then click **`+`** to re-add the new version.
 
 > **First-Launch Gatekeeper Note:** Releases are currently ad-hoc signed rather than Apple-notarized. If macOS warns that Ledge cannot be verified on first launch, either open **System Settings → Privacy & Security** and click **Open Anyway**, or run:
 > ```bash

@@ -16,6 +16,9 @@ struct MenuBarView: View {
             if !coordinator.permissions.isAccessibilityGranted {
                 permissionRequiredSection
             } else {
+                if coordinator.permissions.isLimitedToSelectedApps {
+                    limitedAccessNotice
+                }
                 if !coordinator.groupCoordinator.groups.isEmpty {
                     activeGroupsSection
                     Divider()
@@ -97,7 +100,9 @@ struct MenuBarView: View {
 
     private var statusSubtitle: String {
         if !coordinator.permissions.isAccessibilityGranted {
-            return "Accessibility permission required"
+            return coordinator.permissions.usesSystemProtectionOverrideFlow
+                ? "Window control permission required"
+                : "Accessibility permission required"
         }
         if coordinator.settings.isPaused {
             return "Window tracking paused"
@@ -135,18 +140,28 @@ struct MenuBarView: View {
 
     private var permissionRequiredSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Enable Accessibility Access")
-                .font(.subheadline.weight(.semibold))
+            Text(
+                coordinator.permissions.usesSystemProtectionOverrideFlow
+                    ? "Allow Window Control Access"
+                    : "Enable Accessibility Access"
+            )
+            .font(.subheadline.weight(.semibold))
 
             Text(
-                "Ledge uses macOS Accessibility APIs to track window positions, watch moves and resizes, and switch grouped tabs."
+                coordinator.permissions.usesSystemProtectionOverrideFlow
+                    ? "Open \(coordinator.permissions.settingsPathDescription), click +, and add Ledge. If you just updated Ledge, remove (−) the older entry first."
+                    : "Ledge uses macOS Accessibility APIs to track window positions, watch moves and resizes, and switch grouped tabs."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
-                Button("Grant Permission") {
+                Button(
+                    coordinator.permissions.usesSystemProtectionOverrideFlow
+                        ? "Open System Settings"
+                        : "Grant Permission"
+                ) {
                     coordinator.permissions.requestAccessibilityPermission()
                 }
                 .buttonStyle(.borderedProminent)
@@ -161,6 +176,34 @@ struct MenuBarView: View {
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var limitedAccessNotice: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.shield.fill")
+                .foregroundStyle(.orange)
+                .font(.subheadline)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text("Limited to selected apps")
+                    .font(.caption.weight(.semibold))
+                Text("Only apps allowed in \(coordinator.permissions.settingsPaneName) appear below.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("Settings") {
+                coordinator.permissions.openAccessibilitySettings()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var activeGroupsSection: some View {
